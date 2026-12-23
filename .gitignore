@@ -1,0 +1,10 @@
+# Local tools and settings
+.claude/
+__pycache__/
+*.pyc
+# Earlier design mock-up, not part of the app
+concept-preview/
+# System files
+Thumbs.db
+Desktop.ini
+.DS_Store

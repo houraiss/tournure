@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tournure</title>
+<meta name="description" content="Offline English ⇄ French translator with versions for every context.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f2ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161412" media="(prefers-color-scheme: dark)">
+<script>
+  // Apply the theme chosen in Settings before the page paints (Auto follows the phone).
+  try {
+    var t = ((JSON.parse(localStorage.getItem('tournure:v1') || 'null') || {}).settings || {}).theme;
+    if (t === 'light' || t === 'dark') {
+      document.documentElement.setAttribute('data-theme', t);
+      document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) {
+        m.removeAttribute('media');
+        m.setAttribute('content', t === 'dark' ? '#161412' : '#f4f2ee');
+      });
+    }
+  } catch (e) { /* storage blocked: keep Auto */ }
+</script>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Tournure">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <a class="brand" href="#translate"><img src="icons/icon.svg" alt="" width="30" height="30"><span>Tournure</span></a>
+    <a class="status" id="status" href="#settings">Phrasebook only</a>
+  </header>
+
+  <main>
+    <section id="view-translate" class="view" aria-label="Translate">
+      <div id="install"></div>
+      <div class="dir">
+        <span id="from-lang" class="lang">English</span>
+        <button type="button" class="swap" data-action="swap" aria-label="Swap languages"><span data-icon="swap"></span></button>
+        <span id="to-lang" class="lang">French</span>
+      </div>
+
+      <div class="composer card">
+        <label for="input" class="sr-only">Text to translate</label>
+        <textarea id="input" rows="3" autocomplete="off" autocapitalize="sentences" spellcheck="true"
+          placeholder="Type or paste English…"></textarea>
+        <div class="composer-bar">
+          <button type="button" class="ghost" data-action="clear"><span data-icon="x"></span><span>Clear</span></button>
+          <button type="button" class="ghost" data-action="paste" id="paste-btn"><span data-icon="paste"></span><span>Paste</span></button>
+          <span class="spacer"></span>
+          <button type="button" class="primary" data-action="translate">Translate</button>
+        </div>
+      </div>
+
+      <div class="contexts-wrap" id="contexts-wrap">
+        <p class="contexts-label" id="contexts-label">Show first</p>
+        <div class="contexts" id="contexts" role="radiogroup" aria-labelledby="contexts-label"></div>
+        <p class="context-hint" id="context-hint"></p>
+      </div>
+
+      <div id="setup"></div>
+      <div id="result" aria-live="polite"></div>
+      <div id="recent"></div>
+    </section>
+
+    <section id="view-phrasebook" class="view" aria-label="Phrasebook" hidden>
+      <h1 class="view-title">Phrasebook</h1>
+      <div class="search card">
+        <span data-icon="search"></span>
+        <input id="pb-search" type="search" placeholder="Search English or French" autocomplete="off"
+          aria-label="Search the phrasebook">
+      </div>
+      <div class="cats" id="pb-cats"></div>
+      <div id="pb-list"></div>
+    </section>
+
+    <section id="view-saved" class="view" aria-label="Saved" hidden>
+      <h1 class="view-title">Saved</h1>
+      <div id="saved-list" class="stack"></div>
+    </section>
+
+    <section id="view-settings" class="view" aria-label="Settings" hidden>
+      <h1 class="view-title">Settings</h1>
+      <div id="settings-body"></div>
+    </section>
+  </main>
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="#translate" data-tab="translate"><span data-icon="translate"></span><span>Translate</span></a>
+    <a href="#phrasebook" data-tab="phrasebook"><span data-icon="book"></span><span>Phrasebook</span></a>
+    <a href="#saved" data-tab="saved"><span data-icon="bookmark"></span><span>Saved</span><span class="count" id="saved-count" hidden></span></a>
+    <a href="#settings" data-tab="settings"><span data-icon="sliders"></span><span>Settings</span></a>
+  </nav>
+</div>
+<div class="sheet" id="sheet" hidden>
+  <div class="sheet-panel" id="sheet-body" role="dialog" aria-modal="true" aria-labelledby="sheet-title"></div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<noscript><p style="padding:24px">Tournure needs JavaScript to run.</p></noscript>
+</body>
+</html>
