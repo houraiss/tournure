@@ -156,7 +156,7 @@ export async function isInstalled() {
 }
 
 /** How much of the model a paused download has already stored, in bytes. */
-export async function downloadedBytes() {
+async function downloadedBytes() {
   const dir = await modelDir();
   if (!dir) return 0;
   let have = 0;
@@ -166,6 +166,15 @@ export async function downloadedBytes() {
     if (n < part.size) break;
   }
   return have;
+}
+
+/**
+ * How much of the whole download a paused download has stored, in the bytes install() counts:
+ * the runtime comes first, so once there is some of the model, the runtime is stored too.
+ */
+export async function pausedBytes() {
+  const have = await downloadedBytes();
+  return have ? RUNTIME.size + have : 0;
 }
 
 /**
@@ -182,12 +191,25 @@ export async function install(onProgress, signal) {
     throw new Error(`not enough free space: it needs ${(need / 1e9).toFixed(1)} GB more and the browser allows ${free} GB`);
   }
   const files = await caches.open(RUNTIME_CACHE);
+  let got = 0; // runtime bytes so far: on a slow connection the runtime alone takes minutes
+  let shown = 0;
   for (const f of RUNTIME.files) {
     const url = abs(f);
     if (await files.match(url)) continue;
     const res = await fetch(url, { cache: 'no-store', signal });
-    if (!res.ok) throw new Error(`couldn’t download ${f} (HTTP ${res.status})`);
-    await files.put(url, res);
+    if (!res.ok || !res.body) throw new Error(`couldn’t download ${f} (HTTP ${res.status})`);
+    const counted = res.body.pipeThrough(new TransformStream({
+      transform(chunk, out) {
+        got += chunk.byteLength;
+        if (Date.now() - shown > 200) {
+          shown = Date.now();
+          onProgress?.(have + Math.min(got, RUNTIME.size), AI_BYTES, 'download');
+        }
+        out.enqueue(chunk);
+      },
+    }));
+    // Scripts and WebAssembly are only run with the right type, so the type is kept.
+    await files.put(url, new Response(counted, { headers: { 'Content-Type': res.headers.get('Content-Type') || '' } }));
   }
   onProgress?.(RUNTIME.size + have, AI_BYTES, 'download');
   try { await navigator.storage?.persist?.(); } catch { /* optional */ }

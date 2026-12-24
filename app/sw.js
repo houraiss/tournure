@@ -1,9 +1,9 @@
 // Service worker: keeps the app itself (pages, code, translation engine) on the device.
 // The language packs live in their own cache, written and read by js/engine.js. The AI writer's
 // runtime (vendor/litert-lm/) has its own cache too, filled by js/ai.js when it is installed;
-// its model is kept by the runtime itself.
+// its model is stored in the site's private file storage by js/ai-worker.js.
 // When you publish changes, bump VERSION so phones fetch the new files.
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const SHELL_CACHE = `tournure-shell-${VERSION}`;
 const AI_RUNTIME_CACHE = 'tournure-ai-runtime-0.21.0'; // same name as in js/ai.js
 const SHELL = [

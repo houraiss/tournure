@@ -79,7 +79,7 @@ let voices = [];
 let pbCat = 'all';
 let aiSupport = null; // what this device can run: see ai.support()
 let aiDownload = null; // { controller, done, total, phase } while the AI writer downloads
-let aiPartial = 0; // bytes of the model a paused download has stored
+let aiPartial = 0; // bytes a paused download has stored (runtime and model), as the bar counts them
 let aiStarting = null; // { loaded, total } while its model loads onto the graphics chip
 let aiBroken = ''; // why the AI writer couldn't start, if it failed in this session
 
@@ -816,7 +816,7 @@ async function startAIDownload() {
   } finally {
     aiDownload = null;
   }
-  aiPartial = ok ? 0 : await ai.downloadedBytes().catch(() => 0);
+  aiPartial = ok ? 0 : await ai.pausedBytes().catch(() => 0);
   if (!ok) {
     refreshAIUI();
     return;
@@ -1565,7 +1565,7 @@ function init() {
         state.settings.ai.installed = installed; // e.g. the browser cleared its storage
         store.persist();
       }
-      if (!installed) aiPartial = await ai.downloadedBytes().catch(() => 0);
+      if (!installed) aiPartial = await ai.pausedBytes().catch(() => 0);
     }
     refreshAIUI();
   });
