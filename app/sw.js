@@ -1,13 +1,21 @@
 // Service worker: keeps the app itself (pages, code, translation engine) on the device.
-// The language packs live in their own cache, written and read by js/engine.js.
+// The language packs live in their own cache, written and read by js/engine.js. The AI writer's
+// runtime (vendor/litert-lm/) has its own cache too, filled by js/ai.js when it is installed;
+// its model is kept by the runtime itself.
 // When you publish changes, bump VERSION so phones fetch the new files.
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const SHELL_CACHE = `tournure-shell-${VERSION}`;
+const AI_RUNTIME_CACHE = 'tournure-ai-runtime-0.21.0'; // same name as in js/ai.js
 const SHELL = [
   './',
   'index.html',
   'styles.css',
   'manifest.webmanifest',
+  'js/ai.js',
+  'js/ai-models.js',
+  'js/ai-prompt.js',
+  'js/ai-worker.js',
+  'js/sha256.js',
   'js/app.js',
   'js/engine.js',
   'js/english.js',
@@ -59,6 +67,10 @@ self.addEventListener('fetch', (event) => {
 });
 
 async function fromCache(req) {
+  if (new URL(req.url).pathname.includes('/vendor/litert-lm/')) {
+    const hit = await (await caches.open(AI_RUNTIME_CACHE)).match(req, { ignoreSearch: true });
+    if (hit) return hit;
+  }
   const cache = await caches.open(SHELL_CACHE);
   return (await cache.match(req, { ignoreSearch: true }))
     || (req.mode === 'navigate' ? cache.match('index.html') : undefined);

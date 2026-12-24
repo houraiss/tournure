@@ -7,13 +7,21 @@ everything works here. A phone needs the app on an https address instead.
 
 import functools
 import http.server
+import os
+import re
+import shutil
 import sys
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent / "app"
+RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
+    """Static files, plus single byte ranges (``Range: bytes=a-b``) like Hugging Face serves.
+
+    The AI writer's runtime downloads its 2 GB model in ranges, so testing it here needs them.
+    """
     # Explicit types: Windows sometimes maps .js to text/plain, which breaks modules.
     extensions_map = {
         **http.server.SimpleHTTPRequestHandler.extensions_map,
@@ -27,11 +35,56 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ".png": "image/png",
         ".bin": "application/octet-stream",
         ".spm": "application/octet-stream",
+        ".litertlm": "application/octet-stream",
     }
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Accept-Ranges", "bytes")
         super().end_headers()
+
+    def send_head(self):
+        self._range_left = None
+        match = RANGE.match(self.headers.get("Range", "").strip())
+        path = self.translate_path(self.path)
+        if not match or not os.path.isfile(path):
+            return super().send_head()
+        size = os.path.getsize(path)
+        first, last = match.groups()
+        if first:
+            start, end = int(first), min(int(last), size - 1) if last else size - 1
+        elif last:  # "bytes=-N": the last N bytes
+            start, end = max(size - int(last), 0), size - 1
+        else:
+            return super().send_head()
+        if start >= size or start > end:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        f = open(path, "rb")
+        f.seek(start)
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        self._range_left = end - start + 1
+        return f
+
+    def copyfile(self, source, outputfile):
+        left = getattr(self, "_range_left", None)
+        if left is None:
+            shutil.copyfileobj(source, outputfile)
+            return
+        self._range_left = None
+        while left > 0:
+            chunk = source.read(min(1 << 20, left))
+            if not chunk:
+                break
+            outputfile.write(chunk)
+            left -= len(chunk)
 
 
 def main() -> None:

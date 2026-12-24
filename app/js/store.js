@@ -11,6 +11,9 @@ const DEFAULTS = {
     theme: 'auto', // 'auto' follows the phone, or 'light' / 'dark'
     showExample: true, // the "See it in a message" preview under the main version
     installDismissed: false,
+    // The AI writer (js/ai.js): whether its files are on this device, whether to use it,
+    // whether its "Get the AI writer" card was dismissed, and how long its last answer took.
+    ai: { installed: false, on: true, dismissed: false, lastMs: 0 },
   },
   saved: [],
   history: [],
@@ -25,6 +28,7 @@ function load() {
     if (data && typeof data === 'object') {
       Object.assign(base.settings, data.settings);
       base.settings.voice = { ...DEFAULTS.settings.voice, ...(data.settings?.voice || {}) };
+      base.settings.ai = { ...DEFAULTS.settings.ai, ...(data.settings?.ai || {}) };
       if (Array.isArray(data.saved)) base.saved = data.saved;
       if (Array.isArray(data.history)) base.history = data.history;
     }

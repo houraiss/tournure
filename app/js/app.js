@@ -3,11 +3,12 @@ import { CONTEXTS, CATEGORIES, ENTRIES, gendered, typo, categoryLabel } from './
 import {
   lookupEnglishAll, lookupFrench, meaningScore, register, looksFrench, looksEnglish, normEn, normFr,
 } from './match.js';
-import { frenchVersions, englishVersions, prepareEnglish } from './variants.js';
+import { frenchVersions, englishVersions, prepareEnglish, normKey } from './variants.js';
 import * as engine from './engine.js';
+import * as ai from './ai.js';
 import * as store from './store.js';
 
-const APP_VERSION = '0.2';
+const APP_VERSION = '0.3';
 const { state } = store;
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -15,6 +16,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[c]);
 const MB = (n) => `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)} MB`;
+const GB = (n) => `${(n / 1e9).toFixed(1)} GB`;
+const SIZE = (n) => (n >= 1e9 ? GB(n) : MB(n));
 
 const CTX = Object.fromEntries(CONTEXTS.map((c) => [c.key, c]));
 const CTX_KEYS = CONTEXTS.map((c) => c.key);
@@ -50,6 +53,7 @@ const ICONS = {
   dots: '<circle cx="12" cy="5.5" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="18.5" r="1.2" fill="currentColor"/>',
   chevron: '<path d="M9.5 6l6 6-6 6"/>',
   phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
+  spark: '<path d="M11 3.5l1.9 4.8 4.8 1.9-4.8 1.9L11 17l-1.9-4.9-4.8-1.9 4.8-1.9z"/><path d="M18.5 14.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -73,6 +77,11 @@ let download = null; // { controller, done, total } while the packs download
 let installPrompt = null;
 let voices = [];
 let pbCat = 'all';
+let aiSupport = null; // what this device can run: see ai.support()
+let aiDownload = null; // { controller, done, total, phase } while the AI writer downloads
+let aiPartial = 0; // bytes of the model a paused download has stored
+let aiStarting = null; // { loaded, total } while its model loads onto the graphics chip
+let aiBroken = ''; // why the AI writer couldn't start, if it failed in this session
 
 // ── Helpers ─────────────────────────────────────────────────────
 const frShown = (raw) => typo(gendered(raw, state.settings.gender));
@@ -82,11 +91,14 @@ const packReady = (d) => (d === 'en-fr' ? packs.enfr.ready : packs.fren.ready);
 const allReady = () => packs.enfr.ready && packs.fren.ready;
 const remainingBytes = () => TOTAL_PACKS - packs.enfr.have - packs.fren.have;
 const isVisible = (tab) => !$(`#view-${tab}`).hidden;
+const aiUsable = () => !!aiSupport?.ok && state.settings.ai.installed && state.settings.ai.on && !aiBroken;
 
 // ── Version sets ────────────────────────────────────────────────
 // Every result is a "set": for each context, a list of { text, tip }; the first is shown first.
+// The AI writer writes « désolé(e) » when the writer's gender isn't set; voices read « désolé ».
+const INCLUSIVE = /\((?:e|es|s|ne|nes|le|les|se|ses|te|tes|ve|ves|euse|euses|rice|rices|trice|trices)\)/g;
 const shownText = (set, text) => (set.lang === 'fr' ? frShown(text) : text);
-const spokenText = (set, text) => (set.lang === 'fr' ? frSpoken(text) : text);
+const spokenText = (set, text) => (set.lang === 'fr' ? frSpoken(text).replace(INCLUSIVE, '') : text);
 
 function versionsFor(set, ctx) {
   if (set.versions[ctx]?.length) return set.versions[ctx];
@@ -205,11 +217,11 @@ function versionCard(c, v, ctx, { featured = false, other = false } = {}) {
     ? `<button type="button" class="ctx-btn" data-action="context" data-ctx="${ctx}" data-scroll="1" aria-label="Show ${esc(label)} first">${esc(label)}${icon('chevron')}</button>`
     : `<span class="ctx">${esc(label)}</span>`;
   return `<article class="card ${featured ? 'result featured' : 'variant'}${other ? ' other' : ''}">
-    <div class="v-head">${head}<span class="badges">${registerBadge(set, v.text)}${featured ? `<span class="badge">${esc(set.badge)}</span>` : ''}</span></div>
+    <div class="v-head">${head}<span class="badges">${registerBadge(set, v.text)}${featured ? `<span class="badge${set.ai ? ' ai' : ''}">${esc(set.badge)}</span>` : ''}</span></div>
     <p class="${set.lang}${featured ? ' big' : ''}" lang="${set.lang}">${esc(text)}</p>
     ${tipHtml(v.tip)}
     ${actionsHtml({ text, speech: spokenText(set, v.text), lang: set.lang, src: c.src, label: `${label} · ${set.badge}`, dir: c.dir })}
-    ${featured && c.kind === 'model' ? checkHtml(c) : ''}
+    ${featured && c.kind === 'model' ? checkHtml(c, ctx) : ''}
     ${featured ? exampleHtml(ctx, text, set.lang) : ''}
   </article>`;
 }
@@ -226,32 +238,112 @@ function frFoundHtml(c) {
 function setHtml(c) {
   const { set } = c;
   const ctx = state.settings.context;
-  const list = versionsFor(set, ctx);
-  if (!list.length) return '';
-  const [main, ...more] = list;
-  let html = versionCard(c, main, ctx, { featured: true });
-  if (c.kind === 'frphrase') html += frFoundHtml(c);
-  if (more.length) {
-    html += `<h2 class="section-title">More ways · ${esc(CTX[ctx].label)}</h2>
-      <div class="variants">${more.map((v) => versionCard(c, v, ctx)).join('')}</div>`;
+  // An AI set fills in context by context: a context it hasn't written yet shows the writing card.
+  const writing = set.ai && !set.versions[ctx]?.length;
+  const list = writing ? [] : versionsFor(set, ctx);
+  let html = '';
+  if (writing) {
+    const failed = c.ai?.ctx[ctx]?.state === 'error';
+    html += (failed ? aiFailedCard(c, ctx) : writingCard(c, ctx)) + draftHtml(c, failed);
+  } else {
+    if (!list.length) return '';
+    const [main, ...more] = list;
+    html += versionCard(c, main, ctx, { featured: true });
+    if (c.kind === 'frphrase') html += frFoundHtml(c);
+    if (more.length) {
+      html += `<h2 class="section-title">More ways · ${esc(CTX[ctx].label)}</h2>
+        <div class="variants">${more.map((v) => versionCard(c, v, ctx)).join('')}</div>`;
+    }
   }
   const others = CTX_KEYS.filter((k) => k !== ctx && set.versions[k]?.length);
-  if (others.length) {
+  const pending = set.ai ? CTX_KEYS.filter((k) => k !== ctx && !set.versions[k]?.length
+    && ['queued', 'writing'].includes(c.ai?.ctx[k]?.state)) : [];
+  if (others.length || pending.length) {
     html += `<h2 class="section-title">Other contexts</h2>
-      <div class="variants">${others.map((k) => versionCard(c, set.versions[k][0], k, { other: true })).join('')}</div>`;
+      <div class="variants">${others.map((k) => versionCard(c, set.versions[k][0], k, { other: true })).join('')}${pending.map((k) => pendingCard(c, k)).join('')}</div>`;
   }
   return html;
 }
 
-function checkHtml(c) {
-  if (c.checking) return '<div class="check wait"><span class="spinner"></span><span>Checking the meaning…</span></div>';
-  if (!c.back) return '';
+// ── AI writer: what shows while it writes ───────────────────────
+function aiStatusText(c, ctx) {
+  if (aiStarting) {
+    const pct = aiStarting.total ? Math.round((aiStarting.loaded / aiStarting.total) * 100) : 0;
+    return `Starting the AI writer${pct ? ` · ${pct}%` : ''}. The first start after opening the app takes a little while.`;
+  }
+  const slot = c.ai?.ctx[ctx];
+  if (slot?.state === 'writing') return `Writing natural ${CTX[ctx].label.toLowerCase()} versions…`;
+  const busy = CTX_KEYS.find((k) => c.ai?.ctx[k]?.state === 'writing');
+  return busy ? `Finishing the ${CTX[busy].label.toLowerCase()} versions first…` : 'Waiting for the AI writer…';
+}
+
+const streamText = (c, ctx) => {
+  const first = c.ai?.ctx[ctx]?.partial?.[0]?.text || '';
+  return first ? shownText(c.set, aiClean(first, c.set.lang)) : '';
+};
+
+function writingCard(c, ctx) {
+  const { lang } = c.set;
+  const text = streamText(c, ctx);
+  return `<article class="card result featured writing">
+    <div class="v-head"><span class="ctx">${esc(CTX[ctx].label)}</span><span class="badges"><span class="badge ai">AI writer</span></span></div>
+    <p class="${lang} big stream${text ? '' : ' empty'}" lang="${lang}" data-ai-stream>${esc(text)}</p>
+    <p class="working"><span class="spinner"></span><span data-ai-status>${esc(aiStatusText(c, ctx))}</span></p>
+  </article>`;
+}
+
+function aiFailedCard(c, ctx) {
+  return `<article class="card result featured">
+    <div class="v-head"><span class="ctx">${esc(CTX[ctx].label)}</span><span class="badges"><span class="badge ai">AI writer</span></span></div>
+    <p class="error-text">The AI writer stopped before writing these (${esc(c.aiError || 'unknown reason')}).</p>
+    <button type="button" class="secondary" data-action="translate">Try again</button>
+  </article>`;
+}
+
+/** The quick, closer-to-literal translation, shown while the AI writer works. */
+function draftHtml(c, failed = false) {
+  const v = c.draft && versionsFor(c.draft, state.settings.context)[0];
+  if (!v) return '';
+  return `<div class="card draft">
+    <p class="draft-label">${failed ? 'Quick translation' : 'Quick draft while the AI writes'} (closer to word for word)</p>
+    <p class="${c.draft.lang}" lang="${c.draft.lang}">${esc(shownText(c.draft, v.text))}</p>
+  </div>`;
+}
+
+function pendingCard(c, k) {
+  const now = c.ai.ctx[k].state === 'writing';
+  return `<article class="card variant other pending">
+    <div class="v-head"><button type="button" class="ctx-btn" data-action="context" data-ctx="${k}" data-scroll="1" aria-label="Show ${esc(CTX[k].label)} first">${esc(CTX[k].label)}${icon('chevron')}</button>
+    <span class="badges"><span class="badge">${now ? 'Writing…' : 'Coming up'}</span></span></div>
+  </article>`;
+}
+
+/** Updates the growing text in place, without redrawing the whole result. */
+function updateStream(c, ctx) {
+  if (c !== current || ctx !== state.settings.context) return;
+  const el = $('[data-ai-stream]', els.result);
+  if (el) {
+    const text = streamText(c, ctx);
+    el.textContent = text;
+    el.classList.toggle('empty', !text);
+  }
+  const st = $('[data-ai-status]', els.result);
+  if (st) st.textContent = aiStatusText(c, ctx);
+}
+
+function checkHtml(c, ctx) {
+  // An AI set is checked context by context: its main version, translated back.
+  const aiSet = !!c.set?.ai;
+  const checking = aiSet ? c.checkingCtx === ctx : c.checking;
+  const back = aiSet ? c.backs?.[ctx] : c.back;
+  if (checking) return '<div class="check wait"><span class="spinner"></span><span>Checking the meaning…</span></div>';
+  if (!back) return '';
   const toFr = c.dir === 'en-fr';
-  const s = meaningScore(c.input, c.back, toFr ? 'en' : 'fr');
+  const s = meaningScore(aiSet ? c.src : c.input, back, toFr ? 'en' : 'fr');
   const [cls, title] = s >= 0.8 ? ['ok', 'Meaning check passed']
     : s >= 0.55 ? ['warn', 'Meaning check: close, worth a look'] : ['bad', 'Meaning check: it reads differently'];
   return `<div class="check ${cls}">${icon(cls === 'ok' ? 'check' : 'alert')}<div><strong>${title}</strong>
-    <span>The plain translation, back in ${toFr ? 'English' : 'French'}: “${esc(toFr ? c.back : typo(c.back))}”</span></div></div>`;
+    <span>${aiSet ? 'This version' : 'The plain translation'}, back in ${toFr ? 'English' : 'French'}: “${esc(toFr ? back : typo(back))}”</span></div></div>`;
 }
 
 function downloadHtml() {
@@ -295,10 +387,30 @@ function modelHtml(c) {
       <p class="working"><span class="spinner"></span><span>Translating on this device…${engine.isWarm() ? '' : ' The first one takes a few seconds.'}</span></p>
     </article>`;
   } else {
+    if (c.aiFailed) {
+      html += `<div class="notice-inline">${icon('alert')}<span>The AI writer stopped (${esc(c.aiError)}), so this is the quick translation.</span>
+        <button type="button" class="link-btn" data-action="translate">Try again</button></div>`;
+    }
     html += setHtml(c);
-    html += `<p class="info">Translated on this device, then rewritten for each context. For anything important, read the meaning check above.</p>`;
+    html += c.set.ai
+      ? `<p class="info">Written on this device by the AI writer (${esc(ai.MODEL_NAME)}), for each context. It can still slip: for anything important, read the meaning check.</p>`
+      : `<p class="info">Translated on this device, then rewritten for each context. For anything important, read the meaning check above.</p>`;
   }
-  return html + similarHtml(c.similar);
+  return html + aiPromoHtml(c) + similarHtml(c.similar);
+}
+
+/** Under a quick translation: where to get natural versions, on devices that can run the AI writer. */
+function aiPromoHtml(c) {
+  const a = state.settings.ai;
+  if (c.set?.ai || c.needPacks || !aiSupport?.ok || aiDownload) return '';
+  if (a.installed) {
+    return a.on && aiBroken && !c.aiFailed
+      ? `<p class="info">The AI writer couldn’t start on this device, so this is the quick translation. <a class="link-btn" href="#settings">Details</a></p>` : '';
+  }
+  if (a.dismissed) return '';
+  return `<div class="card ai-promo">${icon('spark')}<div>
+    <p><strong>Want it the way a native speaker would say it?</strong> The AI writer writes natural versions for each context, right on this device, instead of word for word.</p>
+    <a class="link-btn" href="#settings">Get the AI writer · ${GB(ai.AI_BYTES)}</a></div></div>`;
 }
 
 function metaHtml(c) {
@@ -344,6 +456,7 @@ async function runTranslate() {
   }
   const gen = ++generation;
   const d = state.settings.dir;
+  dropAI();
   store.addHistory(src, d);
 
   if (d === 'en-fr') {
@@ -367,36 +480,214 @@ async function runTranslate() {
     renderResult();
     return;
   }
-  if (!packReady(d)) {
-    current.needPacks = true;
+  const c = current;
+  c.useAI = aiUsable();
+  if (!c.useAI && !packReady(d)) {
+    c.needPacks = true;
     renderResult();
     return;
   }
+  if (c.useAI) {
+    // The AI writer fills this set in, one context at a time (see aiWriteAll).
+    c.set = { lang: d === 'en-fr' ? 'fr' : 'en', badge: 'AI writer', ai: true, versions: {} };
+    c.ai = { controller: new AbortController(), ctx: Object.fromEntries(CTX_KEYS.map((k) => [k, { state: 'queued', partial: [] }])) };
+    c.backs = {};
+    aiWriteAll(c, gen);
+  }
   renderResult();
+  if (!packReady(d)) return;
 
-  const c = current;
   const [from, to] = d === 'en-fr' ? ['en', 'fr'] : ['fr', 'en'];
   try {
     const out = (await engine.translate(plain(c.input), from, to)).trim();
     if (gen !== generation) return;
-    c.set = d === 'en-fr'
+    const quick = d === 'en-fr'
       ? { lang: 'fr', badge: 'Offline model', ...frenchVersions(out, { en: c.input, prep: c.prep }) }
       : { lang: 'en', badge: 'Offline model', ...englishVersions(out) };
-    c.checking = state.settings.meaningCheck && packReady(d === 'en-fr' ? 'fr-en' : 'en-fr');
+    if (c.useAI && !c.aiFailed) {
+      // A draft to read while the AI writes, and the fallback if it stops.
+      c.draft = quick;
+      if (!c.set.versions[state.settings.context]?.length) renderResult();
+      return;
+    }
+    c.set = quick;
     renderResult();
-    if (!c.checking) return;
-    const base = d === 'en-fr' ? gendered(c.set.base, 'm') : c.set.base;
-    const back = (await engine.translate(plain(base), to, from)).trim();
-    if (gen !== generation) return;
-    c.back = back;
-    c.checking = false;
-    renderResult();
+    quickCheck(c, gen);
   } catch (err) {
     if (gen !== generation || engine.isStale(err)) return;
     console.error(err);
-    if (c.set) c.checking = false; else c.error = err?.message || String(err);
+    if (!c.set) c.error = err?.message || String(err);
     renderResult();
   }
+}
+
+/** The meaning check for a quick translation: translate it back and compare. */
+async function quickCheck(c, gen) {
+  const d = c.dir;
+  c.checking = state.settings.meaningCheck && packReady(d === 'en-fr' ? 'fr-en' : 'en-fr');
+  if (!c.checking) return;
+  renderResult();
+  const [from, to] = d === 'en-fr' ? ['fr', 'en'] : ['en', 'fr'];
+  try {
+    const base = d === 'en-fr' ? gendered(c.set.base, 'm') : c.set.base;
+    const back = (await engine.translate(plain(base), from, to)).trim();
+    if (gen !== generation) return;
+    c.back = back;
+  } catch (err) {
+    if (gen !== generation || engine.isStale(err)) return;
+    console.warn('Meaning check failed:', err);
+  }
+  c.checking = false;
+  renderResult();
+}
+
+// ── AI writer: writing the versions ────────────────────────────
+/** Stops the AI writer working on the result that is being replaced. */
+function dropAI() {
+  current?.ai?.controller.abort();
+}
+
+/** French punctuation the model sometimes glues on (« réunion? »); typo() then spaces it properly. */
+function aiClean(text, lang) {
+  const t = String(text).trim();
+  if (lang !== 'fr') return t;
+  return t
+    .replace(/([\p{L}\d)»])[\s\u00a0\u202f]*([?!;])(?=\s|$)/gu, '$1 $2')
+    .replace(/([\p{L})»])[\s\u00a0\u202f]*:(?=\s)/gu, '$1 :') // not 10:30
+    .replace(/«[\s\u00a0\u202f]*/g, '« ')
+    .replace(/[\s\u00a0\u202f]*»/g, ' »');
+}
+
+/** The model's versions, cleaned: no repeats, nothing in the wrong language, at most 4. */
+function aiVersions(list, lang) {
+  const seen = new Set();
+  const out = [];
+  for (const v of list) {
+    const text = aiClean(v.text, lang);
+    const key = normKey(text);
+    if (!key || seen.has(key)) continue;
+    if (lang === 'fr' ? looksEnglish(text) && !looksFrench(text) : looksFrench(text) && !looksEnglish(text)) continue;
+    seen.add(key);
+    out.push({ text, tip: v.tip || '' });
+  }
+  return out.slice(0, 4);
+}
+
+/** The context shown first comes first; then the others, in order after it. */
+function nextAiContext(c) {
+  const shown = state.settings.context;
+  if (c.ai.ctx[shown].state === 'queued') return shown;
+  const i = CTX_KEYS.indexOf(shown);
+  return [...CTX_KEYS.slice(i + 1), ...CTX_KEYS.slice(0, i)].find((k) => c.ai.ctx[k].state === 'queued') || null;
+}
+
+function updateAIStartUI() {
+  renderStatus();
+  if (current?.set?.ai) updateStream(current, state.settings.context);
+  if (isVisible('settings')) renderSettings();
+}
+
+/** Loads the model onto the graphics chip if it isn't there yet. */
+function aiEnsureStarted() {
+  if (ai.isStarted()) return ai.start();
+  aiStarting = { loaded: 0, total: 0 };
+  updateAIStartUI();
+  const p = ai.start((prog) => {
+    aiStarting = { loaded: prog.loaded || 0, total: prog.total || 0 };
+    updateAIStartUI();
+  });
+  p.then(() => {
+    aiStarting = null;
+    updateAIStartUI();
+  }, (err) => {
+    aiStarting = null;
+    if (err?.name === 'NotInstalled') {
+      state.settings.ai.installed = false;
+      store.persist();
+    } else {
+      aiBroken = err?.message || String(err);
+      console.error('The AI writer could not start:', err);
+    }
+    refreshAIUI();
+  });
+  return p;
+}
+
+async function aiWriteAll(c, gen) {
+  const { signal } = c.ai.controller;
+  const live = () => gen === generation && current === c && !signal.aborted;
+  try {
+    await aiEnsureStarted();
+  } catch (err) {
+    if (live()) aiFail(c, err, gen);
+    return;
+  }
+  for (;;) {
+    if (!live()) return;
+    const k = nextAiContext(c);
+    if (!k) return;
+    const slot = c.ai.ctx[k];
+    slot.state = 'writing';
+    if (k === state.settings.context) updateStream(c, k); else renderResult();
+    try {
+      const r = await ai.write({ src: c.src, dir: c.dir, ctx: k, gender: state.settings.gender }, (versions) => {
+        slot.partial = versions;
+        updateStream(c, k);
+      }, signal);
+      if (!live()) return;
+      const versions = aiVersions(r.versions, c.set.lang);
+      if (!versions.length) throw new Error('its answer was empty');
+      slot.state = 'done';
+      c.set.versions[k] = versions;
+      state.settings.ai.lastMs = r.ms;
+      store.persist();
+      renderResult();
+      aiCheck(c, k, gen);
+    } catch (err) {
+      if (!live() || err?.name === 'AbortError') return;
+      slot.state = 'error';
+      aiFail(c, err, gen);
+      return;
+    }
+  }
+}
+
+/** Falls back to the quick translation when the AI writer stops. */
+function aiFail(c, err, gen) {
+  console.error('AI writer:', err);
+  c.aiError = err?.message || String(err);
+  for (const k of CTX_KEYS) if (['queued', 'writing'].includes(c.ai.ctx[k].state)) c.ai.ctx[k].state = 'error';
+  if (Object.keys(c.set.versions).length) {
+    // Some contexts are written: keep them, and say the rest couldn't be.
+    renderResult();
+    toast(`The AI writer stopped: ${c.aiError}`);
+    return;
+  }
+  c.aiFailed = true;
+  c.set = c.draft || null; // if the quick translation is still coming, runTranslate shows it
+  if (!c.set && !packReady(c.dir)) c.error = `the AI writer stopped (${c.aiError})`;
+  renderResult();
+  if (c.set) quickCheck(c, gen);
+}
+
+/** The meaning check for an AI version: translate it back with the quick engine and compare. */
+function aiCheck(c, k, gen) {
+  const backDir = c.dir === 'en-fr' ? 'fr-en' : 'en-fr';
+  if (!state.settings.meaningCheck || !packReady(backDir)) return;
+  const [from, to] = c.dir === 'en-fr' ? ['fr', 'en'] : ['en', 'fr'];
+  c.checks = (c.checks || Promise.resolve()).then(async () => {
+    if (gen !== generation || !c.set?.ai) return;
+    c.checkingCtx = k;
+    if (k === state.settings.context) renderResult();
+    try {
+      const text = plain(c.set.versions[k][0].text.replace(INCLUSIVE, ''));
+      c.backs[k] = (await engine.translate(text, from, to)).trim();
+    } catch (err) {
+      if (!engine.isStale(err)) console.warn('Meaning check failed:', err);
+    }
+    c.checkingCtx = null;
+    if (gen === generation && current === c && k === state.settings.context) renderResult();
+  });
 }
 
 function setDir(d) {
@@ -409,6 +700,7 @@ function swapDir(moveOutput) {
   const out = moveOutput ? currentOutput() : null;
   const text = els.input.value;
   setDir(state.settings.dir === 'en-fr' ? 'fr-en' : 'en-fr');
+  dropAI();
   current = null;
   if (out) els.input.value = out;
   autosize();
@@ -429,23 +721,117 @@ function openEntry(id) {
 
 // ── Offline packs ───────────────────────────────────────────────
 function renderStatus() {
-  const pct = download ? Math.round((download.done / download.total) * 100) || 0 : 0;
-  els.status.classList.toggle('ready', allReady() && !download);
-  els.status.classList.toggle('busy', !!download);
-  els.status.textContent = download ? `Downloading ${pct}%` : allReady() ? 'Offline ready' : 'Phrasebook only';
+  const pct = (d) => Math.round((d.done / d.total) * 100) || 0;
+  let text = 'Phrasebook only';
+  let cls = '';
+  if (download) [text, cls] = [`Downloading ${pct(download)}%`, 'busy'];
+  else if (aiDownload) [text, cls] = [`${aiDownload.phase === 'check' ? 'AI check' : 'AI download'} ${pct(aiDownload)}%`, 'busy'];
+  else if (aiStarting) [text, cls] = ['AI starting…', 'busy'];
+  else if (aiUsable()) [text, cls] = ['AI ready', 'ready'];
+  else if (allReady()) [text, cls] = ['Offline ready', 'ready'];
+  els.status.classList.toggle('ready', cls === 'ready');
+  els.status.classList.toggle('busy', cls === 'busy');
+  els.status.textContent = text;
 }
 
 function renderSetup() {
-  if (allReady()) {
-    els.setup.innerHTML = '';
+  let html = '';
+  if (!allReady()) {
+    const started = packs.enfr.have + packs.fren.have > 0;
+    html += `<section class="card setup">
+      <div><h2>${started ? 'Finish the offline packs' : 'Get the offline packs'}</h2>
+      <p>${MB(TOTAL_PACKS)}, once. Then any sentence translates without internet. The phrasebook already works offline.</p></div>
+      ${downloadHtml()}
+    </section>`;
+  }
+  // Once the packs are in, devices that can run it are offered the AI writer.
+  const a = state.settings.ai;
+  if (aiSupport?.ok && !a.installed && (aiDownload || (allReady() && !a.dismissed))) html += aiSetupHtml();
+  els.setup.innerHTML = html;
+}
+
+// ── AI writer: download ─────────────────────────────────────────
+const aiPct = () => (aiDownload ? Math.round((aiDownload.done / aiDownload.total) * 100) || 0 : 0);
+const aiProgressText = () => (aiDownload.phase === 'check'
+  ? `Checking the download · ${aiPct()}%`
+  : `${SIZE(aiDownload.done)} of ${SIZE(aiDownload.total)}`);
+
+function aiDownloadHtml() {
+  if (aiDownload) {
+    return `<div class="progress" data-ai-progress>
+      <div class="bar"><span style="width:${aiPct()}%"></span></div>
+      <div class="progress-text"><span data-ai-progress-text>${aiProgressText()}</span>
+      <button type="button" class="link-btn" data-action="ai-stop-download">Pause</button></div>
+    </div>`;
+  }
+  const label = aiPartial ? `Carry on · ${GB(ai.AI_BYTES - aiPartial)} left` : `Download · ${GB(ai.AI_BYTES)}`;
+  return `<button type="button" class="primary" data-action="ai-download">${icon('download')}<span>${label}</span></button>`;
+}
+
+function aiSetupHtml() {
+  return `<section class="card setup ai-setup">
+    <div><h2>${icon('spark')}<span>${aiPartial || aiDownload ? 'Downloading the AI writer' : 'Get the AI writer'}</span></h2>
+    <p>Natural versions for every context, the way a native speaker would say it, not word for word. It runs on this device. ${GB(ai.AI_BYTES)}, once; Wi-Fi recommended.</p></div>
+    ${aiDownloadHtml()}
+    ${aiDownload ? '' : '<button type="button" class="link-btn" data-action="ai-dismiss">Not now</button>'}
+  </section>`;
+}
+
+function updateAIProgress() {
+  if (!aiDownload) return;
+  for (const el of $$('[data-ai-progress]')) {
+    el.querySelector('.bar > span').style.width = `${aiPct()}%`;
+    el.querySelector('[data-ai-progress-text]').textContent = aiProgressText();
+  }
+  const st = $('[data-ai-dl-status]');
+  if (st) st.textContent = aiDownload.phase === 'check' ? `Checking · ${aiPct()}%` : `Downloading ${aiPct()}%`;
+  renderStatus();
+}
+
+function refreshAIUI() {
+  renderStatus();
+  renderSetup();
+  if (current?.kind === 'model' && !current.set?.ai) renderResult();
+  if (isVisible('settings')) renderSettings();
+}
+
+async function startAIDownload() {
+  if (aiDownload) return;
+  // eslint-disable-next-line no-alert
+  if (navigator.connection?.type === 'cellular' && !confirm(`You seem to be on mobile data. Download ${GB(ai.AI_BYTES)} anyway?`)) return;
+  const controller = new AbortController();
+  aiDownload = { controller, done: aiPartial, total: ai.AI_BYTES, phase: 'download' };
+  refreshAIUI();
+  let ok = false;
+  try {
+    await ai.install((done, total, phase) => {
+      const redraw = phase !== aiDownload.phase;
+      Object.assign(aiDownload, { done, total, phase });
+      if (redraw) refreshAIUI(); else updateAIProgress();
+    }, controller.signal);
+    ok = true;
+  } catch (err) {
+    if (err?.name === 'AbortError') toast('Download paused. Tap “Carry on” to continue from here.');
+    else toast(`Download stopped: ${err?.message || err}. Tap “Carry on” to try again.`, { long: true });
+  } finally {
+    aiDownload = null;
+  }
+  aiPartial = ok ? 0 : await ai.downloadedBytes().catch(() => 0);
+  if (!ok) {
+    refreshAIUI();
     return;
   }
-  const started = packs.enfr.have + packs.fren.have > 0;
-  els.setup.innerHTML = `<section class="card setup">
-    <div><h2>${started ? 'Finish the offline packs' : 'Get the offline packs'}</h2>
-    <p>${MB(TOTAL_PACKS)}, once. Then any sentence translates without internet. The phrasebook already works offline.</p></div>
-    ${downloadHtml()}
-  </section>`;
+  Object.assign(state.settings.ai, { installed: true, on: true });
+  store.persist();
+  aiBroken = '';
+  refreshAIUI();
+  toast('AI writer downloaded. Starting it once to check this device can run it…');
+  try {
+    await aiEnsureStarted();
+    toast('The AI writer is ready. Sentences outside the phrasebook now get natural versions.');
+  } catch (err) {
+    toast(`Downloaded, but it couldn’t start on this device: ${err?.message || err}`);
+  }
 }
 
 function updateProgress() {
@@ -603,7 +989,7 @@ function toast(msg, opts = {}) {
   if (opts.action) el.querySelector('button').addEventListener('click', () => { hide(); opts.onAction(); });
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(hide, opts.action ? 9000 : 2800);
+  toastTimer = setTimeout(hide, opts.action || opts.long ? 9000 : 2800);
 }
 
 async function copyText(text) {
@@ -768,6 +1154,53 @@ function installRowHtml() {
     <button type="button" class="primary btn-sm" data-action="install">${icon('download')}<span>Download app</span></button></div>`;
 }
 
+const AI_REASONS = {
+  ios: 'iPhone and iPad browsers don’t give web apps enough memory to run a language model yet: Safari closes the page. Here Tournure keeps its phrasebook and quick translator. The AI writer works in Chrome or Edge on a computer, and in Chrome on a recent Android phone.',
+  webgpu: 'This browser can’t use the graphics chip for AI (WebGPU). Use the latest Chrome or Edge on a computer, or Chrome on a recent Android phone.',
+  browser: 'The AI writer needs Chrome or Edge (version 137 or later) on a computer, or Chrome on a recent Android phone.',
+  gpu: 'The browser found no graphics chip it can use. Updating the browser, or the graphics drivers on a computer, may help.',
+};
+
+function aiSectionHtml() {
+  const a = state.settings.ai;
+  const intro = '<p class="hint pad">Writes natural versions for each context, the way a native speaker would say it, instead of word for word. It runs on this device and works without internet once downloaded; nothing you type leaves the device.</p>';
+  let rows;
+  if (!aiSupport) rows = '<div class="row"><span>Checking this device…</span><span class="spinner"></span></div>';
+  else if (!aiSupport.ok) {
+    rows = `<div class="row col"><span>Not available on this device</span><p class="hint">${AI_REASONS[aiSupport.reason]}</p></div>`;
+  } else {
+    let status = `<span class="muted">${aiPartial ? `Paused at ${Math.round((aiPartial / ai.AI_BYTES) * 100)}%` : 'Not downloaded'}</span>`;
+    if (aiDownload) status = `<span class="muted" data-ai-dl-status>${aiDownload.phase === 'check' ? 'Checking' : 'Downloading'} ${aiPct()}%</span>`;
+    else if (a.installed && aiBroken) status = '<span class="badc">Couldn’t start</span>';
+    else if (a.installed && aiStarting) status = '<span class="muted">Starting…</span>';
+    else if (a.installed) status = `<span class="okc">${ai.isStarted() ? 'Running' : 'Ready'}</span>`;
+    rows = `<div class="row"><span>${esc(ai.MODEL_NAME)}<small>${GB(ai.AI_BYTES)} · by Google DeepMind</small></span>${status}</div>`;
+    if (a.installed && aiBroken) {
+      rows += `<div class="row col"><p class="hint">${esc(aiBroken)}</p>
+        <button type="button" class="secondary" data-action="ai-retry">Try again</button></div>`;
+    }
+    if (a.installed) {
+      rows += `<label class="row"><span>Use the AI writer<small>For sentences that aren’t in the phrasebook. Off: the quick translator.</small></span>
+          <input type="checkbox" class="switch" data-setting="aiOn"${a.on ? ' checked' : ''}></label>`;
+      if (a.lastMs) rows += `<div class="row"><span>Last answer took</span><span>${(a.lastMs / 1000).toFixed(1)} s</span></div>`;
+      rows += `<div class="row"><span>Free up ${GB(ai.AI_BYTES)}<small>The phrasebook and quick translator keep working.</small></span>
+          <button type="button" class="secondary danger" data-action="ai-remove">Remove</button></div>`;
+    } else {
+      rows += `<div class="row col">${aiDownloadHtml()}
+        <p class="hint">Wi-Fi recommended. You can pause and carry on later. On a phone it needs a recent model with about 8 GB of memory.${aiSupport.lowMemory ? ' This one reports less, so it may not start; if so, Tournure keeps using its quick translator.' : ''}</p></div>`;
+      if (aiPartial && !aiDownload) {
+        rows += `<div class="row"><span>Paused download<small>${GB(aiPartial)} stored so far</small></span>
+          <button type="button" class="secondary danger" data-action="ai-remove" data-partial="1">Delete</button></div>`;
+      }
+    }
+  }
+  return `<section class="card set-sec">
+    <h2>AI writer</h2>
+    ${intro}
+    ${rows}
+  </section>`;
+}
+
 let settingsToken = 0;
 async function renderSettings() {
   const token = ++settingsToken;
@@ -808,6 +1241,7 @@ async function renderSettings() {
     <label class="row"><span>Meaning check<small>Translates the result back to compare it with what you wrote.</small></span>
       <input type="checkbox" class="switch" data-setting="meaningCheck"${s.meaningCheck ? ' checked' : ''}></label>
   </section>
+  ${aiSectionHtml()}
   <section class="card set-sec">
     <h2>Offline packs</h2>
     ${packRows}
@@ -835,7 +1269,8 @@ async function renderSettings() {
   <section class="card set-sec about">
     <h2>About</h2>
     <p>Tournure ${APP_VERSION}. Everything runs on this device: nothing you type is sent anywhere.</p>
-    <p>Phrasebook: ${ENTRIES.length} sentences, each written by hand in ${CONTEXTS.length} contexts, with tips. Other sentences are translated on the device and rewritten for each context.</p>
+    <p>Phrasebook: ${ENTRIES.length} sentences, each written by hand in ${CONTEXTS.length} contexts, with tips. Other sentences are written by the AI writer when it is on, or else translated on the device and rewritten for each context.</p>
+    <p>AI writer: Gemma 4 E2B by Google DeepMind, run with Google’s LiteRT-LM. Both are under the Apache License 2.0.</p>
     <p>Translation engine: Bergamot (Mozilla Public License 2.0). English–French models: the Bergamot project (browser.mt) and Mozilla Firefox Translations, shared under CC BY-SA 4.0.</p>
   </section>`;
 }
@@ -858,6 +1293,7 @@ const actions = {
   clear: () => {
     els.input.value = '';
     autosize();
+    dropAI();
     current = null;
     renderResult();
     els.input.focus();
@@ -897,6 +1333,35 @@ const actions = {
   },
   download: () => startDownload(),
   'stop-download': () => download?.controller.abort(),
+  'ai-download': () => startAIDownload(),
+  'ai-stop-download': () => aiDownload?.controller.abort(),
+  'ai-dismiss': () => {
+    state.settings.ai.dismissed = true;
+    store.persist();
+    renderSetup();
+    toast('You can get the AI writer any time in Settings.');
+  },
+  'ai-retry': () => {
+    aiBroken = '';
+    refreshAIUI();
+    aiEnsureStarted().then(() => toast('The AI writer is running.'), (err) => toast(`It still couldn’t start: ${err?.message || err}`));
+  },
+  'ai-remove': async (b) => {
+    const partial = !!b.dataset.partial;
+    const question = partial
+      ? `Delete the paused download (${GB(aiPartial)})? You can start again later.`
+      : `Remove the AI writer (${GB(ai.AI_BYTES)})? Tournure goes back to its quick translator, and you can download it again later.`;
+    // eslint-disable-next-line no-alert
+    if (!confirm(question)) return;
+    dropAI();
+    await ai.remove();
+    state.settings.ai.installed = false;
+    store.persist();
+    aiBroken = '';
+    aiPartial = 0;
+    refreshAIUI();
+    toast(partial ? 'Paused download deleted' : 'AI writer removed');
+  },
   'remove-packs': async () => {
     // eslint-disable-next-line no-alert
     if (!confirm(`Remove the offline packs (${MB(TOTAL_PACKS)})? The phrasebook keeps working, and you can download them again later.`)) return;
@@ -908,7 +1373,9 @@ const actions = {
     state.settings.gender = b.dataset.value;
     store.persist();
     renderSettings();
-    if (current) renderResult();
+    // The AI writer wrote its versions for the old setting: ask it again.
+    if (current?.set?.ai && els.input.value.trim() === current.src) runTranslate();
+    else if (current) renderResult();
     renderPhrasebookList();
   },
   theme: (b) => {
@@ -977,6 +1444,7 @@ function onChange(e) {
   if (key === 'context') state.settings.context = el.value;
   else if (key === 'meaningCheck') state.settings.meaningCheck = el.checked;
   else if (key === 'showExample') state.settings.showExample = el.checked;
+  else if (key === 'aiOn') state.settings.ai.on = el.checked;
   else if (key === 'voice-fr') state.settings.voice.fr = el.value;
   else if (key === 'voice-en') state.settings.voice.en = el.value;
   store.persist();
@@ -985,6 +1453,14 @@ function onChange(e) {
     renderPhrasebookList();
   }
   if ((key === 'context' || key === 'showExample') && current) renderResult();
+  if (key === 'aiOn') {
+    if (!el.checked) {
+      dropAI();
+      ai.stop(); // frees the graphics memory it holds; it loads again when switched back on
+    }
+    refreshAIUI();
+    if (current?.kind === 'model' && els.input.value.trim() === current.src) runTranslate();
+  }
 }
 
 function route() {
@@ -1043,6 +1519,7 @@ function init() {
   els.input.addEventListener('input', () => {
     autosize();
     if (!els.input.value.trim() && current) {
+      dropAI();
       current = null;
       renderResult();
     }
@@ -1056,6 +1533,8 @@ function init() {
   els.input.addEventListener('focus', () => {
     const d = state.settings.dir;
     if (packReady(d)) engine.warmUp(d === 'en-fr' ? 'en' : 'fr', d === 'en-fr' ? 'fr' : 'en');
+    // Loading the AI writer's model takes a while: start while the sentence is being typed.
+    if (aiUsable() && !ai.isStarted()) aiEnsureStarted().catch(() => {});
   });
   autosize();
 
@@ -1078,6 +1557,18 @@ function init() {
     });
   }
   refreshPacks();
+  ai.support().then(async (s) => {
+    aiSupport = s;
+    if (s.ok) {
+      const installed = await ai.isInstalled();
+      if (installed !== state.settings.ai.installed) {
+        state.settings.ai.installed = installed; // e.g. the browser cleared its storage
+        store.persist();
+      }
+      if (!installed) aiPartial = await ai.downloadedBytes().catch(() => 0);
+    }
+    refreshAIUI();
+  });
   registerServiceWorker();
 }
 

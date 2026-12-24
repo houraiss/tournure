@@ -8,3 +8,6 @@ concept-preview/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# On-device AI model downloaded for local testing (2+ GB, never committed)
+app/models/llm/
