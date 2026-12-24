@@ -12,8 +12,11 @@ const DEFAULTS = {
     showExample: true, // the "See it in a message" preview under the main version
     installDismissed: false,
     // The AI writer (js/ai.js): whether its files are on this device, whether to use it,
-    // whether its "Get the AI writer" card was dismissed, and how long its last answer took.
-    ai: { installed: false, on: true, dismissed: false, lastMs: 0 },
+    // whether its "Get the AI writer" card was dismissed, how long its last answer took, whether
+    // it checks the sentence first, the writer's own instructions, and which model it uses.
+    // model: 'e2b' or 'e4b'; '' until chosen (then the one stored, or the best for the device).
+    ai: { installed: false, on: true, dismissed: false, lastMs: 0, check: true, wishes: '', model: '' },
+    hiddenContexts: [], // contexts unticked in Settings
   },
   saved: [],
   history: [],

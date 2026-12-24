@@ -1,14 +1,18 @@
 // Tournure: the screens and behaviour of the offline translator.
-import { CONTEXTS, CATEGORIES, ENTRIES, gendered, typo, categoryLabel } from './phrasebook.js';
+import {
+  CONTEXTS, BASE_CONTEXTS, CATEGORIES, ENTRIES, gendered, typo, categoryLabel, baseOf,
+} from './phrasebook.js';
 import {
   lookupEnglishAll, lookupFrench, meaningScore, register, looksFrench, looksEnglish, normEn, normFr,
 } from './match.js';
 import { frenchVersions, englishVersions, prepareEnglish, normKey } from './variants.js';
+import { detectContext } from './detect.js';
+import * as voiceIn from './voice.js';
 import * as engine from './engine.js';
 import * as ai from './ai.js';
 import * as store from './store.js';
 
-const APP_VERSION = '0.3';
+const APP_VERSION = '0.4';
 const { state } = store;
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -21,12 +25,15 @@ const SIZE = (n) => (n >= 1e9 ? GB(n) : MB(n));
 
 const CTX = Object.fromEntries(CONTEXTS.map((c) => [c.key, c]));
 const CTX_KEYS = CONTEXTS.map((c) => c.key);
+const BASE_KEYS = BASE_CONTEXTS.map((c) => c.key);
 const TOTAL_PACKS = engine.packSize('enfr') + engine.packSize('fren');
 const TABS = ['translate', 'phrasebook', 'saved', 'settings'];
 const canSpeak = 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window;
 const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent)
   || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isAndroid = /android/i.test(navigator.userAgent);
+const isComputer = !isIOS && !isAndroid;
+const isMac = isComputer && /mac/i.test(navigator.platform || navigator.userAgent);
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const THEME_COLORS = { light: '#f4f2ee', dark: '#161412' };
 
@@ -54,12 +61,15 @@ const ICONS = {
   chevron: '<path d="M9.5 6l6 6-6 6"/>',
   phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
   spark: '<path d="M11 3.5l1.9 4.8 4.8 1.9-4.8 1.9L11 17l-1.9-4.9-4.8-1.9 4.8-1.9z"/><path d="M18.5 14.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
+  stop: '<rect x="7" y="7" width="10" height="10" rx="2.5" fill="currentColor" stroke="none"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
 const els = {
   input: $('#input'), result: $('#result'), setup: $('#setup'), recent: $('#recent'), install: $('#install'),
-  contexts: $('#contexts'), contextHint: $('#context-hint'),
+  contexts: $('#contexts'), contextHint: $('#context-hint'), insights: $('#insights'), voice: $('#voice-btn'),
   fromLang: $('#from-lang'), toLang: $('#to-lang'),
   status: $('#status'), toast: $('#toast'), paste: $('#paste-btn'),
   pbSearch: $('#pb-search'), pbCats: $('#pb-cats'), pbList: $('#pb-list'),
@@ -82,6 +92,8 @@ let aiDownload = null; // { controller, done, total, phase } while the AI writer
 let aiPartial = 0; // bytes a paused download has stored (runtime and model), as the bar counts them
 let aiStarting = null; // { loaded, total } while its model loads onto the graphics chip
 let aiBroken = ''; // why the AI writer couldn't start, if it failed in this session
+let voice = null; // { phase: 'listening' | 'writing', ms, stop } while voice input runs
+let aiHold = null; // { promise, release } while voice input runs: the AI writer's queue waits
 
 // ── Helpers ─────────────────────────────────────────────────────
 const frShown = (raw) => typo(gendered(raw, state.settings.gender));
@@ -92,6 +104,41 @@ const allReady = () => packs.enfr.ready && packs.fren.ready;
 const remainingBytes = () => TOTAL_PACKS - packs.enfr.have - packs.fren.have;
 const isVisible = (tab) => !$(`#view-${tab}`).hidden;
 const aiUsable = () => !!aiSupport?.ok && state.settings.ai.installed && state.settings.ai.on && !aiBroken;
+const srcLang = (c) => (c.dir === 'en-fr' ? 'en' : 'fr');
+const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+
+/** The contexts shown as chips: the AI writer's own only when it can be used, minus any hidden. */
+function visibleContexts() {
+  const hidden = state.settings.hiddenContexts || [];
+  const list = CONTEXTS.filter((c) => (!c.ai || aiUsable()) && !hidden.includes(c.key)).map((c) => c.key);
+  return list.length ? list : BASE_KEYS;
+}
+
+/** The context shown first: the one chosen, or the closest one that is shown. */
+function ctxNow() {
+  const k = state.settings.context;
+  const shown = visibleContexts();
+  if (shown.includes(k)) return k;
+  return shown.includes(baseOf(k)) ? baseOf(k) : shown[0];
+}
+
+/**
+ * Same words, ignoring capitals, punctuation and contractions: a "fix" that only changes those
+ * ("We're" → "We are") isn't one. A missing apostrophe ("dont") still counts as a mistake.
+ */
+const CONTRACTIONS = [
+  [/\bwon't\b/g, 'will not'], [/\bcan't\b/g, 'can not'], [/\bcannot\b/g, 'can not'], [/n't\b/g, ' not'],
+  [/\bi'm\b/g, 'i am'], [/'re\b/g, ' are'], [/'ve\b/g, ' have'], [/'ll\b/g, ' will'], [/'d\b/g, ' would'],
+  [/\b(it|that|what|where|who|how|there|here|he|she|let)'s\b/g, '$1 is'],
+];
+const sameWords = (a, b) => {
+  const n = (s) => {
+    let t = String(s).toLowerCase().replace(/[’‘`´]/g, "'");
+    for (const [re, rep] of CONTRACTIONS) t = t.replace(re, rep);
+    return t.replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  };
+  return n(a) === n(b);
+};
 
 // ── Version sets ────────────────────────────────────────────────
 // Every result is a "set": for each context, a list of { text, tip }; the first is shown first.
@@ -102,11 +149,12 @@ const spokenText = (set, text) => (set.lang === 'fr' ? frSpoken(text).replace(IN
 
 function versionsFor(set, ctx) {
   if (set.versions[ctx]?.length) return set.versions[ctx];
+  if (set.versions[baseOf(ctx)]?.length) return set.versions[baseOf(ctx)];
   const k = CTX_KEYS.find((x) => set.versions[x]?.length);
   return k ? set.versions[k] : [];
 }
 
-const phraseSet = (entry) => ({ lang: 'fr', badge: 'Phrasebook', versions: entry.v });
+const phraseSet = (entry) => ({ lang: 'fr', badge: 'Phrasebook', versions: { ...entry.v } });
 
 // Several phrasebook sentences joined. Greetings and sign-offs ("Bonjour," "Cordialement,")
 // get their own paragraph; a casual line with no final punctuation ends with a line break.
@@ -123,7 +171,7 @@ function composeSet(entries) {
   // Tips come from the longest sentence: "Hi! Can you send me the report?" is about the request.
   const tipFrom = entries.reduce((a, e) => (e.en.length > a.en.length ? e : a), entries[0]);
   const versions = {};
-  for (const k of CTX_KEYS) {
+  for (const k of BASE_KEYS) {
     const n = Math.min(3, Math.max(...entries.map((e) => e.v[k].length)));
     const seen = new Set();
     versions[k] = [];
@@ -139,6 +187,7 @@ function composeSet(entries) {
 
 // ── Live examples: the version inside an email, a text or a conversation ──
 const SCENES = {
+  natural: 'Said your way, in your own tone',
   formal: 'At an office, with a client, or with someone older you don’t know',
   everyday: 'In a shop, at a café, with a neighbour or a colleague',
   friendly: 'With a friend or someone in your family',
@@ -168,10 +217,17 @@ function mailHtml(text, lang) {
 function exampleHtml(ctx, text, lang) {
   let mock;
   let what;
-  if (ctx === 'email') {
+  if (ctx === 'email' || ctx === 'business' || ctx === 'customer') {
     what = 'an email';
     mock = mailHtml(text, lang);
-  } else if (ctx === 'text') {
+  } else if (ctx === 'social') {
+    what = 'a post';
+    mock = `<div class="mock post">
+      <div class="post-top"><span class="avatar">A</span><span class="post-who"><strong>Alex</strong><small>@alex · 2 min</small></span></div>
+      <p class="post-body" lang="${lang}">${esc(text)}</p>
+      <div class="post-meta"><span>♡ 24</span><span>↻ 3</span><span>💬 5</span></div>
+    </div>`;
+  } else if (ctx === 'text' || ctx === 'slang') {
     what = 'a text message';
     mock = `<div class="mock sms">
       <div class="sms-top"><span class="avatar">L</span><span>Léa</span></div>
@@ -180,7 +236,7 @@ function exampleHtml(ctx, text, lang) {
   } else {
     what = 'a conversation';
     mock = `<div class="mock talk">
-      <p class="scene">${esc(SCENES[ctx])}</p>
+      <p class="scene">${esc(SCENES[ctx] || SCENES.everyday)}</p>
       <div class="talk-row"><span class="who">You</span><p class="bubble say" lang="${lang}">${esc(text)}</p></div>
     </div>`;
   }
@@ -196,6 +252,7 @@ function actionsHtml(o) {
     ${canSpeak ? `<button type="button" class="act" data-action="speak" data-lang="${o.lang}" data-text="${esc(o.speech || o.text)}">${icon('speak')}<span>Listen</span></button>` : ''}
     <button type="button" class="act" data-action="copy" data-text="${esc(o.text)}">${icon('copy')}<span>Copy</span></button>
     <button type="button" class="act${saved ? ' on' : ''}" data-action="save" aria-pressed="${saved}" data-src="${esc(o.src)}" data-text="${esc(o.text)}" data-speech="${esc(o.speech || '')}" data-label="${esc(o.label)}" data-dir="${o.dir}">${icon('bookmark')}<span>${saved ? 'Saved' : 'Save'}</span></button>
+    ${o.again ? `<button type="button" class="act" data-action="ai-again" data-ctx="${o.again}" title="Ask the AI writer for new versions">${icon('refresh')}<span>Write again</span></button>` : ''}
   </div>`;
 }
 
@@ -213,15 +270,18 @@ function versionCard(c, v, ctx, { featured = false, other = false } = {}) {
   const { set } = c;
   const text = shownText(set, v.text);
   const label = CTX[ctx].label;
+  const byAI = !!(set.ai || set.by?.[ctx]);
+  const badge = set.by?.[ctx] || set.badge;
+  const again = featured && byAI && aiUsable() && c.ai?.ctx[ctx]?.state === 'done' ? ctx : '';
   const head = other
     ? `<button type="button" class="ctx-btn" data-action="context" data-ctx="${ctx}" data-scroll="1" aria-label="Show ${esc(label)} first">${esc(label)}${icon('chevron')}</button>`
     : `<span class="ctx">${esc(label)}</span>`;
   return `<article class="card ${featured ? 'result featured' : 'variant'}${other ? ' other' : ''}">
-    <div class="v-head">${head}<span class="badges">${registerBadge(set, v.text)}${featured ? `<span class="badge${set.ai ? ' ai' : ''}">${esc(set.badge)}</span>` : ''}</span></div>
+    <div class="v-head">${head}<span class="badges">${registerBadge(set, v.text)}${featured ? `<span class="badge${byAI ? ' ai' : ''}">${esc(badge)}</span>` : ''}</span></div>
     <p class="${set.lang}${featured ? ' big' : ''}" lang="${set.lang}">${esc(text)}</p>
     ${tipHtml(v.tip)}
-    ${actionsHtml({ text, speech: spokenText(set, v.text), lang: set.lang, src: c.src, label: `${label} · ${set.badge}`, dir: c.dir })}
-    ${featured && c.kind === 'model' ? checkHtml(c, ctx) : ''}
+    ${actionsHtml({ text, speech: spokenText(set, v.text), lang: set.lang, src: c.src, label: `${label} · ${badge}`, dir: c.dir, again })}
+    ${featured && (c.kind === 'model' || set.by?.[ctx]) ? checkHtml(c, ctx) : ''}
     ${featured ? exampleHtml(ctx, text, set.lang) : ''}
   </article>`;
 }
@@ -237,32 +297,46 @@ function frFoundHtml(c) {
 
 function setHtml(c) {
   const { set } = c;
-  const ctx = state.settings.context;
-  // An AI set fills in context by context: a context it hasn't written yet shows the writing card.
-  const writing = set.ai && !set.versions[ctx]?.length;
-  const list = writing ? [] : versionsFor(set, ctx);
+  const ctx = ctxNow();
+  const slot = c.ai?.ctx[ctx];
+  const own = !!set.versions[ctx]?.length;
+  // The AI writer fills a set in context by context: one it is still writing shows the writing card.
+  const failed = !own && slot?.state === 'error';
+  const writing = !own && !failed && (set.ai || ['queued', 'writing'].includes(slot?.state));
   let html = '';
-  if (writing) {
-    const failed = c.ai?.ctx[ctx]?.state === 'error';
-    html += (failed ? aiFailedCard(c, ctx) : writingCard(c, ctx)) + draftHtml(c, failed);
-  } else {
+  if (failed) html += aiFailedCard(c, ctx) + draftHtml(c, true);
+  else if (writing) html += writingCard(c, ctx) + draftHtml(c, false);
+  else {
+    const list = versionsFor(set, ctx);
     if (!list.length) return '';
+    // A hand-written set has no version for the AI writer's own contexts: show the closest one.
+    const shownCtx = own ? ctx : baseOf(ctx);
+    if (!own && CTX[ctx].ai) html += closestHtml(ctx, set);
     const [main, ...more] = list;
-    html += versionCard(c, main, ctx, { featured: true });
+    html += versionCard(c, main, shownCtx, { featured: true });
     if (c.kind === 'frphrase') html += frFoundHtml(c);
     if (more.length) {
-      html += `<h2 class="section-title">More ways · ${esc(CTX[ctx].label)}</h2>
-        <div class="variants">${more.map((v) => versionCard(c, v, ctx)).join('')}</div>`;
+      html += `<h2 class="section-title">More ways · ${esc(CTX[shownCtx].label)}</h2>
+        <div class="variants">${more.map((v) => versionCard(c, v, shownCtx)).join('')}</div>`;
     }
   }
-  const others = CTX_KEYS.filter((k) => k !== ctx && set.versions[k]?.length);
-  const pending = set.ai ? CTX_KEYS.filter((k) => k !== ctx && !set.versions[k]?.length
-    && ['queued', 'writing'].includes(c.ai?.ctx[k]?.state)) : [];
+  const keys = visibleContexts();
+  const others = keys.filter((k) => k !== ctx && set.versions[k]?.length);
+  const pending = keys.filter((k) => k !== ctx && !set.versions[k]?.length
+    && ['queued', 'writing'].includes(c.ai?.ctx[k]?.state));
   if (others.length || pending.length) {
     html += `<h2 class="section-title">Other contexts</h2>
       <div class="variants">${others.map((k) => versionCard(c, set.versions[k][0], k, { other: true })).join('')}${pending.map((k) => pendingCard(c, k)).join('')}</div>`;
   }
   return html;
+}
+
+/** For a set without the AI writer's own contexts (the phrasebook's, or the quick translation). */
+function closestHtml(ctx, set) {
+  const label = CTX[ctx].label;
+  const from = set.badge === 'Phrasebook' ? 'The phrasebook has' : 'The quick translation has';
+  return `<div class="notice-inline">${icon('spark')}<span>${from} no ${esc(label)} version of this sentence, so this is its ${esc(CTX[baseOf(ctx)].label)} one.</span>
+    ${aiUsable() ? `<button type="button" class="link-btn" data-action="ai-write-ctx" data-ctx="${ctx}">Write a ${esc(label)} version</button>` : ''}</div>`;
 }
 
 // ── AI writer: what shows while it writes ───────────────────────
@@ -271,10 +345,11 @@ function aiStatusText(c, ctx) {
     const pct = aiStarting.total ? Math.round((aiStarting.loaded / aiStarting.total) * 100) : 0;
     return `Starting the AI writer${pct ? ` · ${pct}%` : ''}. The first start after opening the app takes a little while.`;
   }
-  const slot = c.ai?.ctx[ctx];
-  if (slot?.state === 'writing') return `Writing natural ${CTX[ctx].label.toLowerCase()} versions…`;
+  if (c.ai?.read?.state === 'writing') return 'Reading your sentence first…';
+  if (c.ai?.ctx[ctx]?.state === 'writing') return `Writing the versions for ${CTX[ctx].label}…`;
+  if (c.ai?.rephrase?.state === 'writing') return 'Finding other ways to say your sentence first…';
   const busy = CTX_KEYS.find((k) => c.ai?.ctx[k]?.state === 'writing');
-  return busy ? `Finishing the ${CTX[busy].label.toLowerCase()} versions first…` : 'Waiting for the AI writer…';
+  return busy ? `Finishing the versions for ${CTX[busy].label} first…` : 'Waiting for the AI writer…';
 }
 
 const streamText = (c, ctx) => {
@@ -296,13 +371,13 @@ function aiFailedCard(c, ctx) {
   return `<article class="card result featured">
     <div class="v-head"><span class="ctx">${esc(CTX[ctx].label)}</span><span class="badges"><span class="badge ai">AI writer</span></span></div>
     <p class="error-text">The AI writer stopped before writing these (${esc(c.aiError || 'unknown reason')}).</p>
-    <button type="button" class="secondary" data-action="translate">Try again</button>
+    <button type="button" class="secondary" data-action="${aiUsable() ? 'ai-resume' : 'translate'}">Try again</button>
   </article>`;
 }
 
 /** The quick, closer-to-literal translation, shown while the AI writer works. */
 function draftHtml(c, failed = false) {
-  const v = c.draft && versionsFor(c.draft, state.settings.context)[0];
+  const v = c.draft && versionsFor(c.draft, ctxNow())[0];
   if (!v) return '';
   return `<div class="card draft">
     <p class="draft-label">${failed ? 'Quick translation' : 'Quick draft while the AI writes'} (closer to word for word)</p>
@@ -320,7 +395,7 @@ function pendingCard(c, k) {
 
 /** Updates the growing text in place, without redrawing the whole result. */
 function updateStream(c, ctx) {
-  if (c !== current || ctx !== state.settings.context) return;
+  if (c !== current || ctx !== ctxNow()) return;
   const el = $('[data-ai-stream]', els.result);
   if (el) {
     const text = streamText(c, ctx);
@@ -333,7 +408,7 @@ function updateStream(c, ctx) {
 
 function checkHtml(c, ctx) {
   // An AI set is checked context by context: its main version, translated back.
-  const aiSet = !!c.set?.ai;
+  const aiSet = !!(c.set?.ai || c.set?.by?.[ctx]);
   const checking = aiSet ? c.checkingCtx === ctx : c.checking;
   const back = aiSet ? c.backs?.[ctx] : c.back;
   if (checking) return '<div class="check wait"><span class="spinner"></span><span>Checking the meaning…</span></div>';
@@ -393,7 +468,7 @@ function modelHtml(c) {
     }
     html += setHtml(c);
     html += c.set.ai
-      ? `<p class="info">Written on this device by the AI writer (${esc(ai.MODEL_NAME)}), for each context. It can still slip: for anything important, read the meaning check.</p>`
+      ? `<p class="info">Written on this device by the AI writer (${esc(ai.current().name)}), for each context. It can still slip: for anything important, read the meaning check.</p>`
       : `<p class="info">Translated on this device, then rewritten for each context. For anything important, read the meaning check above.</p>`;
   }
   return html + aiPromoHtml(c) + similarHtml(c.similar);
@@ -410,7 +485,7 @@ function aiPromoHtml(c) {
   if (a.dismissed) return '';
   return `<div class="card ai-promo">${icon('spark')}<div>
     <p><strong>Want it the way a native speaker would say it?</strong> The AI writer writes natural versions for each context, right on this device, instead of word for word.</p>
-    <a class="link-btn" href="#settings">Get the AI writer · ${GB(ai.AI_BYTES)}</a></div></div>`;
+    <a class="link-btn" href="#settings">Get the AI writer · ${GB(ai.bytesFor())}</a></div></div>`;
 }
 
 function metaHtml(c) {
@@ -429,6 +504,7 @@ function wrongLangHtml(d) {
 
 function renderResult() {
   const c = current;
+  renderInsights();
   if (!c) {
     els.result.innerHTML = '';
     renderRecent();
@@ -443,7 +519,7 @@ function renderResult() {
 function currentOutput() {
   const c = current;
   if (!c?.set) return null;
-  const v = versionsFor(c.set, state.settings.context)[0];
+  const v = versionsFor(c.set, ctxNow())[0];
   return v ? plain(shownText(c.set, v.text)) : null;
 }
 
@@ -476,7 +552,15 @@ async function runTranslate() {
       };
     } else current = { kind: 'model', dir: d, src, input: src, similar: [], wrongLang: looksEnglish(src) };
   }
+  current.gen = gen;
+  current.guess = detectContext(src, d === 'en-fr' ? 'en' : 'fr');
   if (current.kind !== 'model') {
+    // The AI writer can still add, when asked, the contexts the phrasebook doesn't have.
+    if (aiUsable()) {
+      current.ai = newAiState(false);
+      current.backs = {};
+    }
+    renderContexts();
     renderResult();
     return;
   }
@@ -488,12 +572,13 @@ async function runTranslate() {
     return;
   }
   if (c.useAI) {
-    // The AI writer fills this set in, one context at a time (see aiWriteAll).
+    // The AI writer reads the sentence, then fills this set in one context at a time (aiWriteAll).
     c.set = { lang: d === 'en-fr' ? 'fr' : 'en', badge: 'AI writer', ai: true, versions: {} };
-    c.ai = { controller: new AbortController(), ctx: Object.fromEntries(CTX_KEYS.map((k) => [k, { state: 'queued', partial: [] }])) };
+    c.ai = newAiState(true);
     c.backs = {};
     aiWriteAll(c, gen);
   }
+  renderContexts();
   renderResult();
   if (!packReady(d)) return;
 
@@ -507,7 +592,7 @@ async function runTranslate() {
     if (c.useAI && !c.aiFailed) {
       // A draft to read while the AI writes, and the fallback if it stops.
       c.draft = quick;
-      if (!c.set.versions[state.settings.context]?.length) renderResult();
+      if (!c.set.versions[ctxNow()]?.length) renderResult();
       return;
     }
     c.set = quick;
@@ -573,17 +658,34 @@ function aiVersions(list, lang) {
   return out.slice(0, 4);
 }
 
-/** The context shown first comes first; then the others, in order after it. */
-function nextAiContext(c) {
-  const shown = state.settings.context;
-  if (c.ai.ctx[shown].state === 'queued') return shown;
-  const i = CTX_KEYS.indexOf(shown);
-  return [...CTX_KEYS.slice(i + 1), ...CTX_KEYS.slice(0, i)].find((k) => c.ai.ctx[k].state === 'queued') || null;
+/**
+ * What the AI writer does for one result. Contexts go 'idle' (only when asked) or 'queued' →
+ * 'writing' → 'done' or 'error'; `read` is the check of the sentence that comes first.
+ */
+function newAiState(queueAll) {
+  return {
+    controller: new AbortController(),
+    ctx: Object.fromEntries(CTX_KEYS.map((k) => [k, { state: queueAll ? 'queued' : 'idle', partial: [], attempt: 1 }])),
+    read: { state: queueAll && state.settings.ai.check ? 'queued' : 'off' },
+    rephrase: { state: 'idle', sentences: [] },
+  };
+}
+
+/** Next job: the context shown, then the best fit, then other ways to say it, then the rest. */
+function nextAiJob(c) {
+  const queued = (k) => c.ai.ctx[k]?.state === 'queued';
+  const shown = ctxNow();
+  if (queued(shown)) return shown;
+  if (c.bestFit && queued(c.bestFit)) return c.bestFit;
+  if (c.ai.rephrase.state === 'queued') return 'rephrase';
+  const keys = visibleContexts();
+  const i = Math.max(0, keys.indexOf(shown));
+  return [...keys.slice(i + 1), ...keys.slice(0, i)].find(queued) || null;
 }
 
 function updateAIStartUI() {
   renderStatus();
-  if (current?.set?.ai) updateStream(current, state.settings.context);
+  if (current?.ai) updateStream(current, ctxNow());
   if (isVisible('settings')) renderSettings();
 }
 
@@ -614,42 +716,112 @@ function aiEnsureStarted() {
 }
 
 async function aiWriteAll(c, gen) {
+  if (c.ai.running) return; // the running loop picks up whatever was queued
+  c.ai.running = true;
   const { signal } = c.ai.controller;
   const live = () => gen === generation && current === c && !signal.aborted;
   try {
-    await aiEnsureStarted();
-  } catch (err) {
-    if (live()) aiFail(c, err, gen);
-    return;
-  }
-  for (;;) {
-    if (!live()) return;
-    const k = nextAiContext(c);
-    if (!k) return;
-    const slot = c.ai.ctx[k];
-    slot.state = 'writing';
-    if (k === state.settings.context) updateStream(c, k); else renderResult();
     try {
-      const r = await ai.write({ src: c.src, dir: c.dir, ctx: k, gender: state.settings.gender }, (versions) => {
-        slot.partial = versions;
-        updateStream(c, k);
-      }, signal);
-      if (!live()) return;
-      const versions = aiVersions(r.versions, c.set.lang);
-      if (!versions.length) throw new Error('its answer was empty');
-      slot.state = 'done';
-      c.set.versions[k] = versions;
-      state.settings.ai.lastMs = r.ms;
-      store.persist();
-      renderResult();
-      aiCheck(c, k, gen);
+      await aiEnsureStarted();
     } catch (err) {
-      if (!live() || err?.name === 'AbortError') return;
-      slot.state = 'error';
-      aiFail(c, err, gen);
+      if (live()) aiFail(c, err, gen);
       return;
     }
+    while (aiHold) await aiHold.promise; // voice input first
+    if (c.ai.read.state === 'queued' && live()) await aiReadSentence(c, gen);
+    for (;;) {
+      while (aiHold) await aiHold.promise;
+      if (!live()) return;
+      const job = nextAiJob(c);
+      if (!job) return;
+      if (job === 'rephrase') {
+        await aiRephrase(c, gen);
+        continue;
+      }
+      const k = job;
+      const slot = c.ai.ctx[k];
+      slot.state = 'writing';
+      if (k === ctxNow()) updateStream(c, k); else renderResult();
+      try {
+        const req = {
+          src: c.src, dir: c.dir, ctx: k, gender: state.settings.gender, meaning: c.read?.meaning,
+          fixed: c.read?.fixed, wishes: state.settings.ai.wishes, attempt: slot.attempt,
+        };
+        const follow = (list) => {
+          slot.partial = list;
+          updateStream(c, k);
+        };
+        let r = await ai.write(req, follow, signal);
+        if (!live()) return;
+        let versions = aiVersions(r.versions, c.set.lang);
+        if (!versions.length && req.meaning) {
+          // Its own reading of a crude sentence ("…using a slur") can make the model refuse:
+          // the sentence alone, it writes. So: once more, without that reading.
+          slot.partial = [];
+          r = await ai.write({ ...req, meaning: '', attempt: req.attempt + 1 }, follow, signal);
+          if (!live()) return;
+          versions = aiVersions(r.versions, c.set.lang);
+        }
+        if (!versions.length) throw new Error('its answer was empty');
+        slot.state = 'done';
+        c.set.versions[k] = versions;
+        if (!c.set.ai) c.set.by = { ...c.set.by, [k]: 'AI writer' };
+        state.settings.ai.lastMs = r.ms;
+        store.persist();
+        renderResult();
+        aiCheck(c, k, gen);
+      } catch (err) {
+        if (!live() || err?.name === 'AbortError') return;
+        slot.state = 'error';
+        aiFail(c, err, gen);
+        return;
+      }
+    }
+  } finally {
+    c.ai.running = false;
   }
+}
+
+/** First, the AI writer reads the sentence: what it means, the best context, any mistakes. */
+async function aiReadSentence(c, gen) {
+  c.ai.read.state = 'writing';
+  updateStream(c, ctxNow());
+  try {
+    const r = await ai.check({ src: c.src, lang: srcLang(c) }, null, c.ai.controller.signal);
+    if (gen !== generation || current !== c) return;
+    if (r.fixed && sameWords(r.fixed, c.src)) r.fixed = '';
+    c.read = r;
+    c.ai.read.state = 'done';
+    if (r.fits) c.bestFit = r.fits;
+    if (r.fixed) c.ai.rephrase.state = 'queued'; // mistakes: also offer other ways to say it
+    renderContexts();
+    renderInsights();
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    c.ai.read.state = 'error';
+    console.warn('The AI writer couldn’t read the sentence:', err);
+  }
+}
+
+/** Three other ways to say the sentence, in its own language. */
+async function aiRephrase(c, gen) {
+  const slot = c.ai.rephrase;
+  slot.state = 'writing';
+  renderInsights();
+  try {
+    const r = await ai.rephrase({ src: c.read?.fixed || c.src, lang: srcLang(c) }, (list) => {
+      slot.sentences = list;
+      renderInsights();
+    }, c.ai.controller.signal);
+    if (gen !== generation || current !== c) return;
+    slot.sentences = r.sentences.filter((t) => !sameWords(t, c.src)).slice(0, 3);
+    slot.state = slot.sentences.length ? 'done' : 'error';
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    slot.state = 'error';
+    console.warn('The AI writer couldn’t rephrase the sentence:', err);
+  }
+  renderInsights();
 }
 
 /** Falls back to the quick translation when the AI writer stops. */
@@ -676,17 +848,17 @@ function aiCheck(c, k, gen) {
   if (!state.settings.meaningCheck || !packReady(backDir)) return;
   const [from, to] = c.dir === 'en-fr' ? ['fr', 'en'] : ['en', 'fr'];
   c.checks = (c.checks || Promise.resolve()).then(async () => {
-    if (gen !== generation || !c.set?.ai) return;
+    if (gen !== generation || !(c.set?.ai || c.set?.by?.[k])) return;
     c.checkingCtx = k;
-    if (k === state.settings.context) renderResult();
+    if (k === ctxNow()) renderResult();
     try {
-      const text = plain(c.set.versions[k][0].text.replace(INCLUSIVE, ''));
+      const text = plain(c.set.versions[k][0].text.replace(INCLUSIVE, '').replace(/\p{Extended_Pictographic}\uFE0F?/gu, '')).trim();
       c.backs[k] = (await engine.translate(text, from, to)).trim();
     } catch (err) {
       if (!engine.isStale(err)) console.warn('Meaning check failed:', err);
     }
     c.checkingCtx = null;
-    if (gen === generation && current === c && k === state.settings.context) renderResult();
+    if (gen === generation && current === c && k === ctxNow()) renderResult();
   });
 }
 
@@ -764,14 +936,14 @@ function aiDownloadHtml() {
       <button type="button" class="link-btn" data-action="ai-stop-download">Pause</button></div>
     </div>`;
   }
-  const label = aiPartial ? `Carry on · ${GB(ai.AI_BYTES - aiPartial)} left` : `Download · ${GB(ai.AI_BYTES)}`;
+  const label = aiPartial ? `Carry on · ${GB(ai.bytesFor() - aiPartial)} left` : `Download · ${GB(ai.bytesFor())}`;
   return `<button type="button" class="primary" data-action="ai-download">${icon('download')}<span>${label}</span></button>`;
 }
 
 function aiSetupHtml() {
   return `<section class="card setup ai-setup">
     <div><h2>${icon('spark')}<span>${aiPartial || aiDownload ? 'Downloading the AI writer' : 'Get the AI writer'}</span></h2>
-    <p>Natural versions for every context, the way a native speaker would say it, not word for word. It runs on this device. ${GB(ai.AI_BYTES)}, once; Wi-Fi recommended.</p></div>
+    <p>Natural versions for every context, the way a native speaker would say it, not word for word, plus spelling fixes and voice input. It runs on this device: ${esc(ai.current().name)} (${esc(ai.current().label)}), ${GB(ai.bytesFor())} once; Wi-Fi recommended. <a class="link-btn" href="#settings">Other size</a></p></div>
     ${aiDownloadHtml()}
     ${aiDownload ? '' : '<button type="button" class="link-btn" data-action="ai-dismiss">Not now</button>'}
   </section>`;
@@ -790,6 +962,7 @@ function updateAIProgress() {
 
 function refreshAIUI() {
   renderStatus();
+  renderContexts();
   renderSetup();
   if (current?.kind === 'model' && !current.set?.ai) renderResult();
   if (isVisible('settings')) renderSettings();
@@ -798,9 +971,9 @@ function refreshAIUI() {
 async function startAIDownload() {
   if (aiDownload) return;
   // eslint-disable-next-line no-alert
-  if (navigator.connection?.type === 'cellular' && !confirm(`You seem to be on mobile data. Download ${GB(ai.AI_BYTES)} anyway?`)) return;
+  if (navigator.connection?.type === 'cellular' && !confirm(`You seem to be on mobile data. Download ${GB(ai.bytesFor())} anyway?`)) return;
   const controller = new AbortController();
-  aiDownload = { controller, done: aiPartial, total: ai.AI_BYTES, phase: 'download' };
+  aiDownload = { controller, done: aiPartial, total: ai.bytesFor(), phase: 'download' };
   refreshAIUI();
   let ok = false;
   try {
@@ -890,9 +1063,9 @@ function renderInstall() {
   els.install.innerHTML = `<section class="card install-card">
     <img class="install-icon" src="icons/icon-192.png" alt="" width="48" height="48">
     <div class="install-text">
-      <h2>Get Tournure on your phone</h2>
-      <p>Install it like an app: its own icon, full screen, and it works offline.</p>
-      <button type="button" class="primary btn-sm" data-action="install">${icon('download')}<span>Download app</span></button>
+      <h2>${isComputer ? 'Install Tournure on this computer' : 'Get Tournure on your phone'}</h2>
+      <p>${isComputer ? 'Its own window and icon, and it works offline.' : 'Install it like an app: its own icon, full screen, and it works offline.'}</p>
+      <button type="button" class="primary btn-sm" data-action="install">${icon('download')}<span>${isComputer ? 'Install app' : 'Download app'}</span></button>
     </div>
     <button type="button" class="icon-btn" data-action="dismiss-install" aria-label="Not now">${icon('x')}</button>
   </section>`;
@@ -1052,13 +1225,88 @@ function renderDir() {
   const enfr = state.settings.dir === 'en-fr';
   els.fromLang.textContent = enfr ? 'English' : 'French';
   els.toLang.textContent = enfr ? 'French' : 'English';
-  els.input.placeholder = enfr ? 'Type or paste English…' : 'Tapez ou collez du français…';
+  els.input.placeholder = voice ? (voice.phase === 'listening' ? (enfr ? 'Listening… speak in English' : 'Je vous écoute… parlez en français')
+    : 'Writing down what you said…') : enfr ? 'Type, paste or speak English…' : 'Tapez, collez ou dictez du français…';
   els.input.lang = enfr ? 'en' : 'fr';
 }
 
-function renderContexts() {
-  els.contexts.innerHTML = CONTEXTS.map((c) => `<button type="button" class="chip" role="radio" aria-checked="${c.key === state.settings.context}" data-action="context" data-ctx="${c.key}">${esc(c.label)}</button>`).join('');
-  els.contextHint.textContent = `${CTX[state.settings.context].label}: ${CTX[state.settings.context].hint.toLowerCase()}.`;
+/** The best context for the current sentence: the AI writer's pick, else the quick guess. */
+function bestFit() {
+  const fit = current && (current.bestFit || current.guess);
+  if (!fit || !CTX[fit]) return '';
+  const keys = visibleContexts();
+  return keys.includes(fit) ? fit : keys.includes(baseOf(fit)) ? baseOf(fit) : '';
+}
+
+function renderContexts(smooth = false) {
+  const now = ctxNow();
+  const fit = bestFit();
+  els.contexts.innerHTML = visibleContexts().map((k) => {
+    const best = k === fit;
+    return `<button type="button" class="chip${best ? ' best' : ''}" role="radio" aria-checked="${k === now}" data-action="context" data-ctx="${k}"${best ? ' title="Best fit for your sentence"' : ''}>${best ? icon('spark') : ''}<span>${esc(CTX[k].label)}</span></button>`;
+  }).join('');
+  els.contextHint.textContent = `${CTX[now].label}: ${lowerFirst(CTX[now].hint)}.`;
+  revealChip(smooth ? 'smooth' : 'auto');
+}
+
+/** Keeps the chosen chip in view when the row scrolls sideways (phones). */
+function revealChip(behavior = 'auto') {
+  clearTimeout(revealChip.timer);
+  revealChip.timer = setTimeout(() => { // after the chips settle (they're redrawn when the AI writer is found)
+    const row = els.contexts;
+    const on = $('[aria-checked="true"]', row);
+    if (!on || row.scrollWidth <= row.clientWidth + 4) return;
+    const left = on.offsetLeft - row.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
+    row.scrollTo({ left: Math.max(0, left), behavior });
+  });
+}
+
+/** Marks the words a correction changed. */
+function diffHtml(a, b) {
+  const A = String(a).split(/\s+/);
+  const B = String(b).split(/\s+/);
+  const L = Array.from({ length: A.length + 1 }, () => new Array(B.length + 1).fill(0));
+  for (let i = A.length - 1; i >= 0; i--) {
+    for (let j = B.length - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  }
+  const keep = new Set();
+  for (let i = 0, j = 0; i < A.length && j < B.length;) {
+    if (A[i] === B[j]) { keep.add(j); i++; j++; } else if (L[i + 1][j] >= L[i][j + 1]) i++; else j++;
+  }
+  return B.map((w, k) => (keep.has(k) ? esc(w) : `<mark>${esc(w)}</mark>`)).join(' ');
+}
+
+/** About the sentence itself: the best context, spelling fixes, other ways to say it. */
+function renderInsights() {
+  const c = current;
+  if (!c) {
+    els.insights.innerHTML = '';
+    return;
+  }
+  const lang = srcLang(c);
+  const parts = [];
+  const fit = bestFit();
+  if (fit && fit !== ctxNow()) {
+    parts.push(`<div class="ins-row">${icon('spark')}<span class="ins-text">Best fit for this sentence: <strong>${esc(CTX[fit].label)}</strong>
+      <span class="ins-btns"><button type="button" class="link-btn" data-action="context" data-ctx="${fit}">Show it</button></span></span></div>`);
+  }
+  if (c.read?.fixed) {
+    parts.push(`<div class="ins-row">${icon('check')}<span class="ins-text">Did you mean: <q lang="${lang}">${diffHtml(c.src, c.read.fixed)}</q>
+      <span class="ins-btns"><button type="button" class="link-btn" data-action="use-fixed">Use this</button>
+      <button type="button" class="link-btn" data-action="copy" data-text="${esc(c.read.fixed)}">Copy</button></span></span></div>`);
+  }
+  const reph = c.ai?.rephrase;
+  if (reph?.sentences.length) {
+    parts.push(`<div class="ins-alts"><p class="ins-label">Other ways to say it</p>${reph.sentences.map((t, i) => `<div class="ins-alt"><span lang="${lang}">${esc(t)}</span>
+      <span class="ins-btns"><button type="button" class="link-btn" data-action="use-rephrase" data-i="${i}">Translate</button>
+      <button type="button" class="link-btn" data-action="copy" data-text="${esc(t)}">Copy</button></span></div>`).join('')}</div>`);
+  } else if (reph?.state === 'writing' || reph?.state === 'queued') {
+    parts.push('<div class="ins-row"><span class="spinner"></span><span class="ins-text muted">Other ways to say it: coming up…</span></div>');
+  } else if (c.kind === 'model' && c.ai?.read.state === 'done' && aiUsable() && reph?.state !== 'error') {
+    parts.push(`<button type="button" class="link-btn ins-more" data-action="ai-rephrase">Other ways to say it in ${lang === 'en' ? 'English' : 'French'}</button>`);
+  }
+  if (c.read?.meaning) parts.push(`<p class="ins-meaning">Understood as: ${esc(c.read.meaning)}</p>`);
+  els.insights.innerHTML = parts.length ? `<section class="card insights" aria-label="About your sentence">${parts.join('')}</section>` : '';
 }
 
 function renderRecent() {
@@ -1092,13 +1340,13 @@ function renderPhrasebookList() {
       ${query ? '<button type="button" class="secondary" data-action="pb-translate">Translate it instead</button>' : ''}</div>`;
     return;
   }
-  const ctx = state.settings.context;
+  const ctx = baseOf(ctxNow());
   const groups = CATEGORIES.map(([k, label]) => ({ label, items: hits.filter((h) => h.e.cat === k) }))
     .filter((g) => g.items.length);
   els.pbList.innerHTML = groups.map((g) => `<section class="pb-group"><h2 class="section-title">${esc(g.label)}</h2>
     <div class="card list">${g.items.map(({ e, id }) => `<button type="button" class="list-item pb-item" data-action="open-entry" data-id="${id}">
       <span class="pb-en" lang="en">${esc(e.en)}</span><span class="pb-fr" lang="fr">${esc(frShown(e.v[ctx][0].text))}</span></button>`).join('')}</div></section>`).join('')
-    + `<p class="pb-count">${ENTRIES.length} sentences, each written for ${CONTEXTS.length} contexts, with tips. Previews show the ${esc(CTX[ctx].label)} version.</p>`;
+    + `<p class="pb-count">${ENTRIES.length} sentences, each written for ${BASE_CONTEXTS.length} contexts, with tips. Previews show the ${esc(CTX[baseOf(ctx)].label)} version.</p>`;
 }
 
 // ── Saved screen ────────────────────────────────────────────────
@@ -1161,7 +1409,48 @@ const AI_REASONS = {
   gpu: 'The browser found no graphics chip it can use. Updating the browser, or the graphics drivers on a computer, may help.',
 };
 
-function aiSectionHtml() {
+/** The two model sizes, to choose from; states: from ai.modelStates(). */
+function modelPickHtml(states) {
+  const now = ai.current().key;
+  const opts = Object.values(ai.MODELS).map((m) => {
+    const st = states?.[m.key] || {};
+    const on = m.key === now;
+    const status = st.installed ? (on ? 'In use' : 'Downloaded')
+      : st.paused ? `Paused at ${Math.round((st.paused / ai.bytesFor(m)) * 100)}%` : 'Not downloaded';
+    return `<label class="model-opt${on ? ' on' : ''}">
+      <input type="radio" name="ai-model" data-setting="aiModel" value="${m.key}"${on ? ' checked' : ''}${aiDownload ? ' disabled' : ''}>
+      <span class="model-text"><span><strong>${esc(m.label)}</strong> · ${esc(m.name)} · ${GB(ai.bytesFor(m))}</span><small>${esc(m.blurb)}</small></span>
+      <span class="model-status ${st.installed ? 'okc' : 'muted'}">${status}</span></label>`;
+  }).join('');
+  const others = Object.values(ai.MODELS).filter((m) => m.key !== now && (states?.[m.key]?.installed || states?.[m.key]?.paused));
+  return `<div class="row col"><span>Model<small>Both run on this device. You can keep one or both.</small></span>
+      <div class="models" role="radiogroup" aria-label="Model">${opts}</div></div>
+    ${others.map((m) => `<div class="row"><span>${esc(m.name)} is also stored<small>${GB(states[m.key].installed ? ai.bytesFor(m) : states[m.key].paused)} on this device</small></span>
+      <button type="button" class="secondary danger" data-action="ai-remove-model" data-model="${m.key}">Remove</button></div>`).join('')}`;
+}
+
+/** Switches the AI writer to the other model size. */
+async function switchModel(key) {
+  const a = state.settings.ai;
+  if (key === ai.current().key) return;
+  if (aiDownload) {
+    toast('Pause the download first.');
+    renderSettings();
+    return;
+  }
+  dropAI();
+  aiStarting = null;
+  await ai.useModel(key); // stops the running one, freeing its graphics memory
+  a.model = key;
+  a.installed = await ai.isInstalled();
+  aiPartial = a.installed ? 0 : await ai.pausedBytes().catch(() => 0);
+  aiBroken = '';
+  store.persist();
+  refreshAIUI();
+  toast(a.installed ? `Now using ${ai.current().name}.` : `${ai.current().name} needs downloading first (${GB(ai.bytesFor())}).`);
+}
+
+function aiSectionHtml(states) {
   const a = state.settings.ai;
   const intro = '<p class="hint pad">Writes natural versions for each context, the way a native speaker would say it, instead of word for word. It runs on this device and works without internet once downloaded; nothing you type leaves the device.</p>';
   let rows;
@@ -1169,21 +1458,26 @@ function aiSectionHtml() {
   else if (!aiSupport.ok) {
     rows = `<div class="row col"><span>Not available on this device</span><p class="hint">${AI_REASONS[aiSupport.reason]}</p></div>`;
   } else {
-    let status = `<span class="muted">${aiPartial ? `Paused at ${Math.round((aiPartial / ai.AI_BYTES) * 100)}%` : 'Not downloaded'}</span>`;
+    let status = `<span class="muted">${aiPartial ? `Paused at ${Math.round((aiPartial / ai.bytesFor()) * 100)}%` : 'Not downloaded'}</span>`;
     if (aiDownload) status = `<span class="muted" data-ai-dl-status>${aiDownload.phase === 'check' ? 'Checking' : 'Downloading'} ${aiPct()}%</span>`;
     else if (a.installed && aiBroken) status = '<span class="badc">Couldn’t start</span>';
     else if (a.installed && aiStarting) status = '<span class="muted">Starting…</span>';
     else if (a.installed) status = `<span class="okc">${ai.isStarted() ? 'Running' : 'Ready'}</span>`;
-    rows = `<div class="row"><span>${esc(ai.MODEL_NAME)}<small>${GB(ai.AI_BYTES)} · by Google DeepMind</small></span>${status}</div>`;
+    rows = modelPickHtml(states);
+    rows += `<div class="row"><span>${esc(ai.current().name)}<small>${GB(ai.bytesFor())} · by Google DeepMind</small></span>${status}</div>`;
     if (a.installed && aiBroken) {
       rows += `<div class="row col"><p class="hint">${esc(aiBroken)}</p>
         <button type="button" class="secondary" data-action="ai-retry">Try again</button></div>`;
     }
     if (a.installed) {
       rows += `<label class="row"><span>Use the AI writer<small>For sentences that aren’t in the phrasebook. Off: the quick translator.</small></span>
-          <input type="checkbox" class="switch" data-setting="aiOn"${a.on ? ' checked' : ''}></label>`;
+          <input type="checkbox" class="switch" data-setting="aiOn"${a.on ? ' checked' : ''}></label>
+        <label class="row"><span>Check my sentence first<small>Fixes spelling, finds the best context and other ways to say it. Adds a few seconds.</small></span>
+          <input type="checkbox" class="switch" data-setting="aiCheck"${a.check ? ' checked' : ''}></label>
+        <div class="row col"><label for="ai-wishes">Your instructions<small>Followed in every version, for example “Use Québec French” or “No emojis”.</small></label>
+          <textarea id="ai-wishes" class="wishes" data-setting="aiWishes" rows="2" maxlength="300" placeholder="Optional">${esc(a.wishes)}</textarea></div>`;
       if (a.lastMs) rows += `<div class="row"><span>Last answer took</span><span>${(a.lastMs / 1000).toFixed(1)} s</span></div>`;
-      rows += `<div class="row"><span>Free up ${GB(ai.AI_BYTES)}<small>The phrasebook and quick translator keep working.</small></span>
+      rows += `<div class="row"><span>Free up ${GB(ai.bytesFor())}<small>The phrasebook and quick translator keep working.</small></span>
           <button type="button" class="secondary danger" data-action="ai-remove">Remove</button></div>`;
     } else {
       rows += `<div class="row col">${aiDownloadHtml()}
@@ -1205,6 +1499,7 @@ let settingsToken = 0;
 async function renderSettings() {
   const token = ++settingsToken;
   const info = await storageInfo();
+  const states = aiSupport?.ok ? await ai.modelStates().catch(() => null) : null;
   if (token !== settingsToken) return;
   const s = state.settings;
   const packRows = Object.entries(engine.PAIRS).map(([key, p]) => {
@@ -1234,14 +1529,20 @@ async function renderSettings() {
   <section class="card set-sec">
     <h2>Translation</h2>
     <label class="row"><span>Context shown first</span>
-      <select data-setting="context">${CONTEXTS.map((c) => `<option value="${c.key}"${c.key === s.context ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>
+      <select data-setting="context">${visibleContexts().map((k) => `<option value="${k}"${k === ctxNow() ? ' selected' : ''}>${esc(CTX[k].label)}</option>`).join('')}</select></label>
+    <div class="row col"><span>Contexts<small>Tick the ones you use.${aiUsable() ? '' : ' Same tone, Business, Customers, Social media and Slang come with the AI writer.'}</small></span>
+      <div class="picks">${CONTEXTS.map((c) => {
+    const off = c.ai && !aiUsable();
+    const on = !(s.hiddenContexts || []).includes(c.key);
+    return `<label class="pick${off ? ' off' : ''}"><input type="checkbox" data-setting="ctxShow" data-ctx="${c.key}"${on ? ' checked' : ''}${off ? ' disabled' : ''}><span>${esc(c.label)}</span></label>`;
+  }).join('')}</div></div>
     <div class="row col"><span>I'm writing as</span>
       <div class="seg" role="radiogroup" aria-label="I'm writing as">${genderSeg}</div>
       <p class="hint">Changes words like désolé / désolée. “Show both” writes désolé(e).</p></div>
     <label class="row"><span>Meaning check<small>Translates the result back to compare it with what you wrote.</small></span>
       <input type="checkbox" class="switch" data-setting="meaningCheck"${s.meaningCheck ? ' checked' : ''}></label>
   </section>
-  ${aiSectionHtml()}
+  ${aiSectionHtml(states)}
   <section class="card set-sec">
     <h2>Offline packs</h2>
     ${packRows}
@@ -1268,18 +1569,153 @@ async function renderSettings() {
   </section>
   <section class="card set-sec about">
     <h2>About</h2>
-    <p>Tournure ${APP_VERSION}. Everything runs on this device: nothing you type is sent anywhere.</p>
-    <p>Phrasebook: ${ENTRIES.length} sentences, each written by hand in ${CONTEXTS.length} contexts, with tips. Other sentences are written by the AI writer when it is on, or else translated on the device and rewritten for each context.</p>
-    <p>AI writer: Gemma 4 E2B by Google DeepMind, run with Google’s LiteRT-LM. Both are under the Apache License 2.0.</p>
+    <p>Tournure ${APP_VERSION}. Everything runs on this device: nothing you type or say is sent anywhere.</p>
+    <p>Phrasebook: ${ENTRIES.length} sentences, each written by hand in ${BASE_CONTEXTS.length} contexts, with tips. Other sentences are written by the AI writer when it is on, or else translated on the device and rewritten for each context.</p>
+    <p>AI writer: Gemma 4 E2B or E4B by Google DeepMind, run with Google’s LiteRT-LM. Both are under the Apache License 2.0. It also fixes spelling, suggests the best context, offers other ways to say a sentence, and writes down what you say.</p>
     <p>Translation engine: Bergamot (Mozilla Public License 2.0). English–French models: the Bergamot project (browser.mt) and Mozilla Firefox Translations, shared under CC BY-SA 4.0.</p>
   </section>`;
+}
+
+// ── Voice input ─────────────────────────────────────────────────
+// With the AI writer, its model writes down what was said, on this device. Without it, the
+// browser's own recognition is used only if it runs on the device too; otherwise a tip.
+function holdAI() {
+  if (aiHold) return;
+  let release;
+  const promise = new Promise((r) => { release = r; });
+  aiHold = { promise, release };
+}
+
+function releaseAI() {
+  aiHold?.release();
+  aiHold = null;
+}
+
+const mmss = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+
+function renderVoice() {
+  const b = els.voice;
+  if (!b) return;
+  b.classList.toggle('rec', voice?.phase === 'listening');
+  b.classList.toggle('busy', voice?.phase === 'writing');
+  b.disabled = voice?.phase === 'writing';
+  b.innerHTML = voice?.phase === 'listening'
+    ? `${icon('stop')}<span class="mic-time">${mmss(voice.ms || 0)}</span>`
+    : voice?.phase === 'writing' ? '<span class="spinner"></span>' : icon('mic');
+  const label = voice?.phase === 'listening' ? 'Stop and use what I said' : voice ? 'Writing down what you said' : 'Speak instead of typing';
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  renderDir();
+}
+
+/** Puts what was said in the text box, then translates it. */
+function useSpoken(text) {
+  const now = els.input.value.trim();
+  const keep = now && now !== current?.src; // text typed but not translated yet: add to it
+  els.input.value = keep ? `${now} ${text}` : text;
+  autosize();
+  runTranslate();
+}
+
+function voiceError(err) {
+  const n = err?.name;
+  if (n === 'AbortError') return;
+  if (n === 'NotAllowedError' || n === 'SecurityError') toast('Tournure needs your permission to use the microphone (in the browser’s site settings).');
+  else if (n === 'NotFoundError' || n === 'OverconstrainedError') toast('No microphone was found on this device.');
+  else if (n === 'Silence') toast('Nothing was heard. Try again, a little closer to the microphone.');
+  else if (n === 'NoVoice') toast('Voice input can’t run on this device’s graphics chip. Your keyboard’s microphone key works too.');
+  else toast(`Voice input stopped: ${err?.message || err}`);
+}
+
+async function startVoice() {
+  if (voice?.phase === 'listening') {
+    voice.stop();
+    return;
+  }
+  if (voice) return;
+  const lang = state.settings.dir === 'en-fr' ? 'en' : 'fr';
+  if (!aiUsable() || !voiceIn.canRecord()) {
+    voiceWithoutAI(lang);
+    return;
+  }
+  holdAI(); // what the AI writer is writing finishes, then it waits for this
+  try {
+    const rec = await voiceIn.record({
+      onTick: (ms) => {
+        if (voice?.phase !== 'listening') return;
+        voice.ms = ms;
+        const t = $('.mic-time', els.voice);
+        if (t) t.textContent = mmss(ms);
+      },
+    });
+    voice = { phase: 'listening', ms: 0, stop: rec.stop };
+    renderVoice();
+    if (!ai.isStarted()) aiEnsureStarted().catch(() => {}); // loads while you speak
+    const wav = await rec.done;
+    voice = { phase: 'writing' };
+    renderVoice();
+    const r = await ai.transcribe(wav, lang, (t) => {
+      if (t) els.input.placeholder = `${t}…`;
+    });
+    voice = null;
+    releaseAI();
+    renderVoice();
+    if (r.text) useSpoken(r.text);
+    else toast('Nothing was heard. Try again, a little closer to the microphone.');
+  } catch (err) {
+    console.warn('Voice input:', err);
+    voiceError(err);
+  } finally {
+    voice = null;
+    releaseAI();
+    renderVoice();
+  }
+}
+
+async function voiceWithoutAI(lang) {
+  const code = lang === 'en' ? 'en-US' : 'fr-FR';
+  const local = await voiceIn.localSpeech(code);
+  if (local === 'available') {
+    try {
+      const l = voiceIn.listenLocally(code, (t) => { els.input.placeholder = `${t}…`; });
+      voice = { phase: 'listening', ms: 0, stop: l.stop };
+      renderVoice();
+      const text = await l.done;
+      voice = null;
+      renderVoice();
+      if (text) useSpoken(text);
+      else toast('Nothing was heard. Try again, a little closer to the microphone.');
+    } catch (err) {
+      voiceError(err);
+    } finally {
+      voice = null;
+      renderVoice();
+    }
+    return;
+  }
+  const a = state.settings.ai;
+  const name = lang === 'en' ? 'English' : 'French';
+  const step = (ic, html) => `<li><span class="step-icon">${icon(ic)}</span><span>${html}</span></li>`;
+  const aiLine = !aiSupport?.ok ? ''
+    : a.installed ? step('spark', 'Turn the <strong>AI writer</strong> on in Settings: it also writes down what you say, on this device.')
+      : step('spark', 'Get the <strong>AI writer</strong> in Settings: it also writes down what you say, on this device.');
+  openSheet(`<div class="sheet-head"><h2 id="sheet-title">Speak instead of typing</h2>
+      <button type="button" class="icon-btn" data-action="close-sheet" aria-label="Close">${icon('x')}</button></div>
+    <ol class="steps">
+      ${aiLine}
+      ${step('mic', 'Or tap the <strong>microphone key</strong> on your keyboard and speak: most phones write it down for you.')}
+      ${local === 'downloadable' ? step('download', `This browser can also recognise ${name} offline once it has its speech pack.
+        <button type="button" class="link-btn" data-action="voice-pack" data-lang="${code}">Get the ${name} speech pack</button>`) : ''}
+    </ol>
+    <p class="hint">Tournure never sends your voice anywhere: it only uses recognition that runs on this device.</p>
+    <button type="button" class="primary wide" data-action="close-sheet" data-autofocus>Got it</button>`);
 }
 
 // ── Events ──────────────────────────────────────────────────────
 function showContext(ctx, scroll) {
   state.settings.context = ctx;
   store.persist();
-  renderContexts();
+  renderContexts(true);
   if (current) renderResult();
   renderPhrasebookList();
   if (scroll && current) {
@@ -1334,6 +1770,69 @@ const actions = {
   download: () => startDownload(),
   'stop-download': () => download?.controller.abort(),
   'ai-download': () => startAIDownload(),
+  voice: () => startVoice(),
+  'voice-pack': async (b) => {
+    b.disabled = true;
+    b.textContent = 'Getting it…';
+    const ok = await voiceIn.installLocalSpeech(b.dataset.lang);
+    closeSheet();
+    toast(ok ? 'Speech pack ready: tap the microphone again.' : 'The browser couldn’t get the speech pack.');
+  },
+  'ai-again': (b) => {
+    const c = current;
+    const k = b.dataset.ctx;
+    if (!c?.ai || !aiUsable()) return;
+    const slot = c.ai.ctx[k];
+    Object.assign(slot, { state: 'queued', partial: [], attempt: (slot.attempt || 1) + 1 });
+    delete c.set.versions[k];
+    if (c.set.by) delete c.set.by[k];
+    if (c.backs) delete c.backs[k];
+    renderResult();
+    aiWriteAll(c, c.gen);
+  },
+  'ai-resume': () => {
+    // Start again where the AI writer stopped: every context it couldn't write goes back in the queue.
+    const c = current;
+    if (!c?.ai || !aiUsable()) return runTranslate();
+    for (const k of CTX_KEYS) if (c.ai.ctx[k].state === 'error') Object.assign(c.ai.ctx[k], { state: 'queued', partial: [] });
+    if (c.ai.rephrase.state === 'error') c.ai.rephrase.state = 'idle';
+    c.aiError = '';
+    renderResult();
+    aiWriteAll(c, c.gen);
+  },
+  'ai-write-ctx': (b) => {
+    const c = current;
+    if (!c || !aiUsable()) return;
+    c.ai ||= newAiState(false);
+    c.backs ||= {};
+    c.ai.ctx[b.dataset.ctx].state = 'queued';
+    renderResult();
+    aiWriteAll(c, c.gen);
+  },
+  'ai-rephrase': () => {
+    const c = current;
+    if (!c?.ai || !aiUsable()) return;
+    c.ai.rephrase.state = 'queued';
+    renderInsights();
+    aiWriteAll(c, c.gen);
+  },
+  'use-fixed': () => {
+    const c = current;
+    if (!c?.read?.fixed) return;
+    els.input.value = c.read.fixed;
+    autosize();
+    c.src = c.read.fixed; // the versions still to come are written for the corrected sentence
+    c.read.fixed = '';
+    store.addHistory(c.src, c.dir);
+    renderInsights();
+  },
+  'use-rephrase': (b) => {
+    const t = current?.ai?.rephrase.sentences[Number(b.dataset.i)];
+    if (!t) return;
+    els.input.value = t;
+    autosize();
+    runTranslate();
+  },
   'ai-stop-download': () => aiDownload?.controller.abort(),
   'ai-dismiss': () => {
     state.settings.ai.dismissed = true;
@@ -1346,11 +1845,20 @@ const actions = {
     refreshAIUI();
     aiEnsureStarted().then(() => toast('The AI writer is running.'), (err) => toast(`It still couldn’t start: ${err?.message || err}`));
   },
+  'ai-remove-model': async (b) => {
+    const m = ai.MODELS[b.dataset.model];
+    if (!m || m.key === ai.current().key) return;
+    // eslint-disable-next-line no-alert
+    if (!confirm(`Remove ${m.name} from this device? You can download it again later.`)) return;
+    await ai.remove(m);
+    renderSettings();
+    toast(`${m.name} removed`);
+  },
   'ai-remove': async (b) => {
     const partial = !!b.dataset.partial;
     const question = partial
       ? `Delete the paused download (${GB(aiPartial)})? You can start again later.`
-      : `Remove the AI writer (${GB(ai.AI_BYTES)})? Tournure goes back to its quick translator, and you can download it again later.`;
+      : `Remove the AI writer’s ${ai.current().name} (${GB(ai.bytesFor())})? Tournure goes back to its quick translator, and you can download it again later.`;
     // eslint-disable-next-line no-alert
     if (!confirm(question)) return;
     dropAI();
@@ -1445,14 +1953,28 @@ function onChange(e) {
   else if (key === 'meaningCheck') state.settings.meaningCheck = el.checked;
   else if (key === 'showExample') state.settings.showExample = el.checked;
   else if (key === 'aiOn') state.settings.ai.on = el.checked;
+  else if (key === 'aiCheck') state.settings.ai.check = el.checked;
+  else if (key === 'aiModel') {
+    switchModel(el.value);
+    return;
+  }
+  else if (key === 'aiWishes') state.settings.ai.wishes = el.value.trim();
+  else if (key === 'ctxShow') {
+    const hidden = new Set(state.settings.hiddenContexts || []);
+    if (el.checked) hidden.delete(el.dataset.ctx); else hidden.add(el.dataset.ctx);
+    if (!CONTEXTS.some((c) => (!c.ai || aiUsable()) && !hidden.has(c.key))) {
+      hidden.delete(el.dataset.ctx); // keep at least one
+      el.checked = true;
+    }
+    state.settings.hiddenContexts = [...hidden];
+  }
   else if (key === 'voice-fr') state.settings.voice.fr = el.value;
   else if (key === 'voice-en') state.settings.voice.en = el.value;
   store.persist();
-  if (key === 'context') {
-    renderContexts();
-    renderPhrasebookList();
-  }
-  if ((key === 'context' || key === 'showExample') && current) renderResult();
+  if (key === 'context') renderPhrasebookList();
+  if (key === 'ctxShow' || key === 'context') renderContexts();
+  if (key === 'ctxShow') renderSettings();
+  if ((key === 'context' || key === 'showExample' || key === 'ctxShow') && current) renderResult();
   if (key === 'aiOn') {
     if (!el.checked) {
       dropAI();
@@ -1467,6 +1989,7 @@ function route() {
   const name = location.hash.slice(1);
   const tab = TABS.includes(name) ? name : 'translate';
   for (const t of TABS) $(`#view-${t}`).hidden = t !== tab;
+  if (tab === 'translate') revealChip();
   for (const a of $$('.tabs a')) {
     if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
@@ -1511,11 +2034,25 @@ function init() {
   }, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !els.sheet.hidden) closeSheet();
+    else if (e.key === 'Escape' && voice?.phase === 'listening') voice.stop();
+    // "/" jumps to the text box, as on many sites (not while typing somewhere).
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && els.sheet.hidden
+      && !e.target.closest?.('input, textarea, select, [contenteditable]')) {
+      e.preventDefault();
+      if (location.hash !== '#translate' && location.hash) location.hash = '#translate';
+      els.input.focus();
+    }
   });
+  if (isMac) $('#kbd-hint').textContent = '⌘ + Enter';
   darkQuery.addEventListener?.('change', () => {
     if (state.settings.theme === 'auto') applyTheme();
   });
   els.pbSearch.addEventListener('input', renderPhrasebookList);
+  let resizing = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizing);
+    resizing = setTimeout(() => revealChip(), 150);
+  });
   els.input.addEventListener('input', () => {
     autosize();
     if (!els.input.value.trim() && current) {
@@ -1560,6 +2097,16 @@ function init() {
   ai.support().then(async (s) => {
     aiSupport = s;
     if (s.ok) {
+      const a = state.settings.ai;
+      if (!ai.MODELS[a.model]) {
+        // Not chosen yet: the one already stored (or partly), else the best for this device:
+        // the larger model on a computer, the faster one on a phone.
+        const st = await ai.modelStates().catch(() => ({}));
+        const stored = Object.keys(ai.MODELS).find((k) => st[k]?.installed) || Object.keys(ai.MODELS).find((k) => st[k]?.paused);
+        a.model = stored || (isComputer && !s.lowMemory ? 'e4b' : 'e2b');
+        store.persist();
+      }
+      await ai.useModel(a.model);
       const installed = await ai.isInstalled();
       if (installed !== state.settings.ai.installed) {
         state.settings.ai.installed = installed; // e.g. the browser cleared its storage

@@ -1,7 +1,7 @@
 // The AI writer's worker: runs Gemma 4 with Google's LiteRT-LM runtime on the graphics chip
 // (WebGPU), away from the page, so typing and scrolling stay smooth while it loads and writes.
 // js/ai.js sends it messages; each answer carries the id of the message it answers.
-import { Engine, getOrLoadGlobalLiteRtLm } from '../vendor/litert-lm/litert-lm.js';
+import { Backend, Engine, getOrLoadGlobalLiteRtLm } from '../vendor/litert-lm/litert-lm.js';
 import { Sha256 } from './sha256.js';
 import { PART_BYTES, modelParts } from './ai-models.js';
 
@@ -13,6 +13,7 @@ let starting = null;
 let spare = null;
 let conversationConfig = null; // to make a new spare if a clone ever fails
 let prefaceTokens = 0;
+let voice = false; // whether the engine was started with its audio encoder (voice input)
 let job = null; // the answer being written: { id, conv, cancelled }
 const controllers = new Map(); // download id → AbortController
 const cancelledEarly = new Set(); // answers cancelled before they started
@@ -223,7 +224,7 @@ async function start(m) {
         throw err;
       }
       await getOrLoadGlobalLiteRtLm(m.wasmDir);
-      engine = await Engine.create({
+      const options = {
         model: m.model,
         // Hands the runtime the stored file (and so its load progress): it never downloads here.
         modelCache: {
@@ -234,11 +235,24 @@ async function start(m) {
         maxNumTokens: m.maxNumTokens,
         onModelLoadProgress: loadProgress(m.id),
         ...(m.engineOptions || {}),
-      });
+      };
+      voice = false;
+      if (m.voice) {
+        // The model can listen too (its audio encoder), for voice input. If the device can't
+        // run that part, the AI writer starts without it rather than not at all.
+        try {
+          engine = await Engine.create({ ...options, audioBackend: Backend.GPU });
+          voice = true;
+        } catch (e) {
+          console.warn('AI writer: starting without voice input, which failed:', e);
+        }
+      }
+      engine ??= await Engine.create(options);
       conversationConfig = {
         ...m.preface,
         samplerConfig: m.sampler,
-        sessionConfig: { maxOutputTokens: m.maxOutputTokens },
+        // Writing never needs the audio encoder: only the voice conversations turn it on.
+        sessionConfig: { maxOutputTokens: m.maxOutputTokens, ...(voice ? { audioModalityEnabled: false } : {}) },
         thinkingConfig: { enableThinking: false },
         prefillPrefaceOnInit: true,
       };
@@ -258,7 +272,7 @@ async function start(m) {
   const st = engine?.settings || {};
   send({
     type: 'ready', id: m.id, ms,
-    info: { prefaceTokens, speculative: st.speculativeDecodingConfig, vision: st.visionBackend, audio: st.audioBackend, backend: st.backend },
+    info: { prefaceTokens, voice, speculative: st.speculativeDecodingConfig, backend: st.backend },
   });
 }
 
@@ -316,6 +330,46 @@ async function write({ id, text }) {
   }
 }
 
+/** Writes down what was said in a recording (WAV bytes), in a short conversation of its own. */
+async function transcribe({ id, audio, prompt }) {
+  if (!engine) throw new Error('the AI writer has not started');
+  if (!voice) {
+    const e = new Error('voice input can’t run on this device');
+    e.name = 'NoVoice';
+    throw e;
+  }
+  if (cancelledEarly.delete(id)) {
+    send({ type: 'done', id, text: '', cancelled: true, ms: 0, firstMs: 0 });
+    return;
+  }
+  const conv = await engine.createConversation({
+    samplerConfig: { temperature: 0, k: 1, p: 1 }, // the most likely words, nothing invented
+    sessionConfig: { maxOutputTokens: 400, audioModalityEnabled: true },
+    thinkingConfig: { enableThinking: false },
+  });
+  job = { id, conv, cancelled: false };
+  const t0 = performance.now();
+  let first = 0;
+  let out = '';
+  try {
+    const message = { role: 'user', content: [{ type: 'audio', data: audio }, { type: 'text', text: prompt }] };
+    for await (const chunk of conv.sendMessageStream(message)) {
+      if (job.cancelled) break;
+      const parts = typeof chunk.content === 'string' ? [{ type: 'text', text: chunk.content }] : (chunk.content ?? []);
+      for (const p of parts) if (p.type === 'text' && p.text) out += p.text;
+      if (out && !first) first = performance.now();
+      send({ type: 'partial', id, text: out });
+    }
+    send({
+      type: 'done', id, text: out, cancelled: job.cancelled,
+      ms: Math.round(performance.now() - t0), firstMs: first ? Math.round(first - t0) : 0,
+    });
+  } finally {
+    job = null;
+    Promise.resolve().then(() => conv.close()).catch(() => {});
+  }
+}
+
 function cancel(id) {
   if (job?.id !== id) {
     cancelledEarly.add(id); // not started yet
@@ -330,6 +384,7 @@ async function stop() {
   spare = null;
   engine = null;
   starting = null;
+  voice = false;
   await Promise.resolve().then(() => b?.close()).catch(() => {});
   await Promise.resolve().then(() => e?.close()).catch(() => {});
 }
@@ -340,6 +395,7 @@ self.onmessage = async ({ data: m }) => {
     else if (m.type === 'abort') controllers.get(m.id)?.abort();
     else if (m.type === 'start') await start(m);
     else if (m.type === 'write') await write(m);
+    else if (m.type === 'transcribe') await transcribe(m);
     else if (m.type === 'cancel') cancel(m.id);
     else if (m.type === 'stop') {
       await stop();

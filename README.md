@@ -3,33 +3,62 @@
 **Open the app: https://houraiss.github.io/tournure/** and tap **Download app** to install it
 on your phone.
 
-A small installable web app (PWA) for iPhone, Android and computers. Type a sentence and get
-versions for five contexts: Formal, Work email, Everyday, Friendly and Text message. It works
+A small installable web app (PWA) for iPhone, Android, laptops and desktops. Type or speak a
+sentence and get versions for each context: Formal, Work email, Everyday, Friendly and Text
+message, plus Same tone, Business, Customers, Social media and Slang with the AI writer. It works
 both ways (English → French and French → English). After a one-time setup it needs no
-internet: everything runs on the device, and nothing you type is sent anywhere.
+internet: everything runs on the device, and nothing you type or say is sent anywhere.
 
 On Android phones and computers it can also use an **AI writer**: a small language model that
 runs on the device and writes each version the way a native speaker would say it, instead of
-word for word.
+word for word. It also fixes spelling, suggests the best context, offers other ways to say the
+sentence, and writes down what you say.
 
 "Tournure" (French for a turn of phrase) is a working name.
 
 ## What it does
 
-- **AI writer (Android and computers).** Gemma 4 E2B, Google DeepMind's 2-billion-parameter
-  model, runs on the device's graphics chip through Google's LiteRT-LM runtime (WebGPU).
+- **AI writer (Android and computers).** Gemma 4, Google DeepMind's on-device model, runs on
+  the device's graphics chip through Google's LiteRT-LM runtime (WebGPU). It comes in two
+  sizes: **Standard** (E2B, 2.4 GB), the default on phones, and **Best quality** (E4B, 3.4 GB),
+  the default on computers. E4B writes more natural and more varied French and picks contexts
+  better, at about half the speed. You can keep one or both (Settings → AI writer → Model).
   For any sentence outside the phrasebook it writes three versions per context with a tip
   each, keeping the meaning and the intention rather than the words: "Let me know when
   you're free to catch up" becomes « Dis-moi quand tu es libre pour qu'on se voie », where the
   quick translator wrote « libre de rattraper votre retard ». The context shown first is written
   first and appears word by word; the others follow. While it writes, the quick translation
   below is shown as a draft. It is also used for the meaning check, and in place of the AI
-  writer if that ever stops. It's a one-time 2.4 GB download (Settings → AI writer) that you
-  can pause and resume. It is checked against its SHA-256 and then works offline. The
+  writer if that ever stops. It's a one-time download (Settings → AI writer) that you can
+  pause and resume. It is checked against its SHA-256 and then works offline. The
   instructions and examples it is given are in `app/js/ai-prompt.js`.
-- **Five contexts, five different versions.** Each context chip shows its own first version,
-  then "More ways" (up to three more), each with a tip on when it fits best. The other
-  contexts are listed underneath; tap one to make it the main version.
+- **Faithful, not filtered.** The AI writer keeps every part of the message (greetings, the
+  people addressed, jokes, emojis) and never adds or repeats anything. Slang, swearing and
+  insults keep their strength: only Formal, Work email, Business and Customers change the
+  wording, and keep the meaning. If the model's own safety training refuses a crude sentence
+  anyway, the app asks again in a way it answers.
+- **It reads your sentence first** (Settings → AI writer → Check my sentence first):
+  - **Did you mean:** spelling and grammar fixes, with the changed words marked, to use or
+    copy. Slang, shorthand and contractions are not treated as mistakes.
+  - **Best fit:** the context that suits the sentence (for example Customers for a refund
+    apology, Business for a quote) is marked with a spark and written early. Without the AI
+    writer, a quick word-based guess does this (`app/js/detect.js`).
+  - **Other ways to say it:** three rephrasings in the same language, to translate or copy.
+  - **Understood as:** what the AI writer took the sentence to mean.
+- **Ten contexts.** Formal, Work email, Everyday, Friendly and Text message are in the
+  phrasebook too; Same tone (your own tone, in natural words), Business (B2B), Customers (B2C),
+  Social media and Slang come with the AI writer. Each chip shows its own first version, then
+  "More ways", each with a tip on when it fits best. **Write again** asks for new versions.
+  Settings → Contexts hides the ones you don't use, and **Your instructions** (for example "Use
+  Québec French") applies to every version.
+- **Voice input.** The microphone button records up to 30 seconds. With the AI writer, the same
+  model writes down what you said, on the device (about 6 seconds for a sentence, in English or
+  French), then translates it. Without it, the browser's own speech recognition is used only if
+  it runs on the device; otherwise the app suggests your keyboard's microphone key.
+- **Laptops and desktops.** A navigation rail, the text box beside the results, grids for the
+  phrasebook, saved items and settings, and keyboard shortcuts: Ctrl+Enter (⌘+Enter on a Mac)
+  translates, / jumps to the text box, Esc stops a recording. On phones the context chips
+  scroll sideways in one row. Chrome and Edge can install it as a desktop app.
 - **Live examples.** "See it in an email / a text message / a conversation" shows the main
   version inside a mock email (with greeting and sign-off), a text bubble, or a short scene.
 - **Phrasebook.** 82 everyday sentences written by hand, with two to four versions per
@@ -60,9 +89,11 @@ word for word.
      Screen → Add.
 3. Open Tournure from its new icon. Go to **Settings → Offline packs → Download** (53 MB, once).
    On iPhone, do this inside the installed app: it keeps its own storage, separate from Safari.
-4. **Android:** for natural versions of any sentence, also get **Settings → AI writer →
-   Download** (2.4 GB, once; Wi-Fi recommended). It needs a recent phone with about 8 GB of
-   memory, in Chrome. On iPhone this section explains why it isn't available (see Known limits).
+4. **Android and computers:** for natural versions of any sentence, spelling fixes and voice
+   input, also get **Settings → AI writer → Download** (once; Wi-Fi recommended). Choose
+   **Standard** (Gemma 4 E2B, 2.4 GB) or **Best quality** (Gemma 4 E4B, 3.4 GB, for computers).
+   On a phone it needs a recent model with about 8 GB of memory, in Chrome. On iPhone this
+   section explains why it isn't available (see Known limits).
 5. Turn on airplane mode and translate something to check it works offline.
 
 ## Run it on this computer
@@ -76,10 +107,12 @@ check them, `python scripts/fetch_assets.py` downloads them again (about 58 MB) 
 file against its published SHA-256 hash.
 
 To test the AI writer without downloading it from Hugging Face each time, put
-`gemma-4-E2B-it-gpu.litertlm` (from https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm,
-the commit pinned in `app/js/ai-models.js`) in `app/models/llm/`. On localhost the app uses that
-copy instead. The folder is git-ignored, and `scripts/serve.py` serves byte ranges so a paused
-download can resume.
+`gemma-4-E2B-it-gpu.litertlm` (from https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm)
+in `app/models/llm/`, and `gemma-4-E4B-it-gpu.litertlm` (from
+https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm) in `app/models/llm/e4b/`, at
+the commits pinned in `app/js/ai-models.js`. On localhost the app uses those copies instead.
+The folder is git-ignored, and `scripts/serve.py` serves byte ranges so a paused download can
+resume.
 
 ## Publishing an update
 
@@ -111,10 +144,12 @@ copies then fetch the new files and show "Tournure was updated · Reload".
 | `app/js/english.js` | English rules: greetings, contractions, styles |
 | `app/js/match.js` | Phrasebook matching, meaning check, tu/vous detection |
 | `app/js/engine.js` | Offline packs (download, checks, storage) and the translation engine |
-| `app/js/ai.js` | The AI writer: can this device run it, download, start, write |
+| `app/js/ai.js` | The AI writer: can this device run it, which model, download, start, write, check, rephrase, transcribe |
 | `app/js/ai-worker.js` | Runs the model in a worker; stores it in parts in the site's private file storage and checks it |
-| `app/js/ai-prompt.js` | What the AI writer is asked (instructions, worked examples) and how its answer is read |
-| `app/js/ai-models.js` | The model and runtime files, sizes and hashes |
+| `app/js/ai-prompt.js` | What the AI writer is asked (instructions, contexts, worked examples) and how its answers are read |
+| `app/js/ai-models.js` | The two models (E2B, E4B) and the runtime: files, sizes and hashes |
+| `app/js/detect.js` | Smart detect without the AI writer: the likely context from typical words |
+| `app/js/voice.js` | Voice input: records the microphone as a 16 kHz WAV for the model |
 | `app/js/sha256.js` | SHA-256 in pieces, to check the 2.4 GB model without holding it in memory |
 | `app/js/store.js` | Settings, saved items and history (kept on the device) |
 | `app/js/packs.js` | List of pack files with sizes and hashes (generated) |
@@ -136,10 +171,11 @@ copies then fetch the new files and show "Tournure was updated · Reload".
   and in the app's About section. **Before an app-store release**, switch to Mozilla's MPL-2.0
   models from https://github.com/mozilla/firefox-translations-models. CC BY-SA terms don't sit
   well with store DRM.
-- **AI writer model:** Gemma 4 E2B by Google DeepMind, Apache License 2.0
-  (https://gemma.ai/models/gemma-4/model-card/). It isn't stored in this repository: each
-  device downloads the unmodified LiteRT-LM build from
-  https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm.
+- **AI writer models:** Gemma 4 E2B and E4B by Google DeepMind, Apache License 2.0
+  (https://gemma.ai/models/gemma-4/model-card/). They aren't stored in this repository: each
+  device downloads the unmodified LiteRT-LM build it uses from
+  https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm or
+  https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm.
 - **LiteRT-LM** (`app/vendor/litert-lm/`): Apache License 2.0. `NOTICE.md` there lists the
   files and the two small changes made to them.
 - The app's own code, phrasebook and icons have no licence yet, which means all rights are
@@ -152,13 +188,26 @@ copies then fetch the new files and show "Tournure was updated · Reload".
   the phone. It works in Chrome or Edge 137+ on a computer, and in Chrome on a recent Android
   phone. On iPhone a native app could run it; that would need a Mac and an Apple developer
   account.
-- **AI writer speed:** on a laptop's built-in Intel graphics, the first start takes about
-  20 seconds after the app opens; then each context takes 10–20 seconds (the first words
-  appear after about a second). All five contexts take a minute or more.
+- **AI writer speed** (measured on a laptop's built-in Intel graphics):
+
+  | | Standard (E2B) | Best quality (E4B) |
+  |---|---|---|
+  | First start after the app opens | about 35 s | about 85 s |
+  | Reading the sentence (fixes, best fit) | 3–4 s | 5–11 s |
+  | Each context (first words after) | 8–19 s (1 s) | 18–34 s (4 s) |
+  | Voice input, one sentence | about 6 s | about 12 s |
+
+  The context shown first, then the best fit, are written first; all ten take a few minutes.
+  Turning off "Check my sentence first" saves the reading step.
 - **AI writer quality:** French → English versions read naturally. English → French first
-  versions are usually natural; the second and third are sometimes clumsy, and it can slip
-  (for example « on se voit dans un peu » for "see you in a bit"). It is a 2-billion-parameter
-  model, and its tips can be off too. Read the meaning check for anything important.
+  versions are usually natural. With E2B, the second and third are sometimes clumsy or the
+  same as the first, and it can slip (for example « on se voit dans un peu » for "see you in a
+  bit"). E4B slips less, but can add a small greeting such as « ça va ? ». Their tips can be
+  off too. Read the meaning check for anything important: it compares meaning, so it can
+  flag a slang word it doesn't know even when the version is right.
+- **Very crude sentences:** the model's own safety training sometimes refuses one (E2B more
+  than E4B), against its instructions. The app then asks again without its own reading of the
+  sentence, which worked in every case tested.
 
 - For sentences outside the phrasebook and phrase tables, rules write the context versions.
   They were checked on many sentences, but they can read a little stiffly. Hand-written

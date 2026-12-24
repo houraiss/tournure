@@ -3,7 +3,7 @@
 // runtime (vendor/litert-lm/) has its own cache too, filled by js/ai.js when it is installed;
 // its model is stored in the site's private file storage by js/ai-worker.js.
 // When you publish changes, bump VERSION so phones fetch the new files.
-const VERSION = '0.3.1';
+const VERSION = '0.4.0';
 const SHELL_CACHE = `tournure-shell-${VERSION}`;
 const AI_RUNTIME_CACHE = 'tournure-ai-runtime-0.21.0'; // same name as in js/ai.js
 const SHELL = [
@@ -17,6 +17,7 @@ const SHELL = [
   'js/ai-worker.js',
   'js/sha256.js',
   'js/app.js',
+  'js/detect.js',
   'js/engine.js',
   'js/english.js',
   'js/formulas.js',
@@ -26,6 +27,7 @@ const SHELL = [
   'js/phrasebook.js',
   'js/store.js',
   'js/variants.js',
+  'js/voice.js',
   'vendor/bergamot/translator.js',
   'vendor/bergamot/worker/translator-worker.js',
   'vendor/bergamot/worker/bergamot-translator-worker.js',

@@ -1,5 +1,5 @@
 // Phrasebook matching and sentence similarity: instant, offline, no model needed.
-import { ENTRIES, CONTEXTS, gendered } from './phrasebook.js';
+import { ENTRIES, BASE_CONTEXTS, gendered } from './phrasebook.js';
 
 const strip = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
@@ -127,7 +127,7 @@ export function lookupEnglishAll(text) {
 // Every French version of every phrase (all contexts, all variants, both genders).
 const FR_INDEX = [];
 ENTRIES.forEach((entry, id) => {
-  for (const { key } of CONTEXTS) {
+  for (const { key } of BASE_CONTEXTS) {
     for (const item of entry.v[key] || []) {
       const forms = new Set(['m', 'f'].map((g) => normFr(gendered(item.text, g))));
       for (const n of forms) FR_INDEX.push({ id, ctx: key, ...profile(n) });
@@ -151,10 +151,61 @@ export function lookupFrench(text) {
   return { id: bestId, entry: ENTRIES[bestId], ctxs, score: best };
 }
 
+// For the meaning check only: words that say the same thing in another register count as one
+// ("Hello buddies" = "Hi there, my friends"), so a natural rewrite isn't flagged for its wording,
+// while a dropped or changed part still is.
+function sameWords(groups) {
+  const m = new Map();
+  for (const [key, list] of Object.entries(groups)) for (const w of list.split(' ')) m.set(w, key);
+  return m;
+}
+const SAME = {
+  en: sameWords({
+    hello: 'hello hi hey hiya howdy greetings yo sup',
+    friend: 'friend friends buddy buddies pal pals mate mates guys folks fellas bro bros dude dudes homie homies everyone everybody yall gang crew lads',
+    bye: 'bye goodbye cya farewell',
+    thank: 'thank thanks cheers grateful appreciate',
+    sorry: 'sorry apologies apologize apologise apology',
+    swear: 'fuck fucking fuckin fucked damn damned shit shitty crap bloody freaking frigging goddamn',
+    okay: 'okay alright fine',
+    yes: 'yes yeah yep yup',
+    no: 'no nope nah',
+    can: 'can could able',
+  }),
+  fr: sameWords({
+    salut: 'salut bonjour bonsoir coucou hello yo wesh hey',
+    ami: 'ami amis amie amies pote potes poto potos copain copains copine copines gars mecs frerot frero bro monde tous',
+    merci: 'merci remercie remercions',
+    desole: 'desole desolee desoles desolees pardon excuse excusez navre navree',
+    juron: 'putain merde bordel',
+    accord: 'accord ok okay dac',
+    oui: 'oui ouais ouaip',
+    non: 'non nan',
+    tu: 'tu vous toi te t',
+    ton: 'ton ta votre',
+    tes: 'tes vos',
+  }),
+};
+const DROP = {
+  en: new Set([...FILLERS, 'my', 'um', 'uh']),
+  fr: new Set(['le', 'la', 'les', 'l', 'un', 'une', 'des', 'de', 'du', 'd', 'mon', 'ma', 'mes', 'alors', 'bon', 'ben', 'bah', 'eh', 'oh', 'juste', 'vraiment', 'tres', 'donc', 'quoi']),
+};
+function canon(n, lang) {
+  const out = [];
+  for (const w of n.split(' ')) {
+    const k = SAME[lang].get(w) ?? w;
+    if (!k || DROP[lang].has(k)) continue;
+    if (k === 'there' && out[out.length - 1] === 'hello') continue; // "hello there" = "hello"
+    out.push(k);
+  }
+  return out.join(' ');
+}
+
 /** How close two sentences in the same language are, 0..1 (used by the meaning check). */
 export function meaningScore(a, b, lang) {
-  const norm = lang === 'fr' ? normFr : normEn;
-  return score(profile(norm(a)), profile(norm(b)));
+  const l = lang === 'fr' ? 'fr' : 'en';
+  const norm = l === 'fr' ? normFr : normEn;
+  return score(profile(canon(norm(a), l)), profile(canon(norm(b), l)));
 }
 
 /** 'vous', 'tu', 'mixed' or null for a French sentence. */

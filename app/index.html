@@ -40,6 +40,7 @@
 
   <main>
     <section id="view-translate" class="view" aria-label="Translate">
+      <div class="compose-col">
       <div id="install"></div>
       <div class="dir">
         <span id="from-lang" class="lang">English</span>
@@ -55,6 +56,8 @@
           <button type="button" class="ghost" data-action="clear"><span data-icon="x"></span><span>Clear</span></button>
           <button type="button" class="ghost" data-action="paste" id="paste-btn"><span data-icon="paste"></span><span>Paste</span></button>
           <span class="spacer"></span>
+          <span class="kbd-hint" id="kbd-hint" aria-hidden="true">Ctrl + Enter</span>
+          <button type="button" class="mic" data-action="voice" id="voice-btn" aria-label="Speak instead of typing" title="Speak instead of typing"><span data-icon="mic"></span></button>
           <button type="button" class="primary" data-action="translate">Translate</button>
         </div>
       </div>
@@ -64,10 +67,14 @@
         <div class="contexts" id="contexts" role="radiogroup" aria-labelledby="contexts-label"></div>
         <p class="context-hint" id="context-hint"></p>
       </div>
+      <div id="insights" aria-live="polite"></div>
+      </div>
 
-      <div id="setup"></div>
-      <div id="result" aria-live="polite"></div>
-      <div id="recent"></div>
+      <div class="result-col">
+        <div id="setup"></div>
+        <div id="result" aria-live="polite"></div>
+        <div id="recent"></div>
+      </div>
     </section>
 
     <section id="view-phrasebook" class="view" aria-label="Phrasebook" hidden>

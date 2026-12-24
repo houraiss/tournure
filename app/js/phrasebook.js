@@ -15,13 +15,24 @@
 //   "désolé{e}"            -> désolé / désolée / désolé(e)
 //   "{heureux|heureuse}"   -> heureux / heureuse / heureux/heureuse
 
+// Contexts marked `ai` are written by the AI writer only: the phrasebook and the quick
+// translator have the other five, and fall back to the closest of those (CLOSEST).
 export const CONTEXTS = [
+  { key: 'natural', label: 'Same tone', hint: 'Your own tone, in natural words', ai: true },
   { key: 'formal', label: 'Formal', hint: 'Strangers, officials, older people' },
   { key: 'email', label: 'Work email', hint: 'Professional writing' },
+  { key: 'business', label: 'Business', hint: 'Partners, suppliers and client companies (B2B)', ai: true },
+  { key: 'customer', label: 'Customers', hint: 'Speaking to customers: service, orders, bookings (B2C)', ai: true },
   { key: 'everyday', label: 'Everyday', hint: 'Polite and natural' },
   { key: 'friendly', label: 'Friendly', hint: 'Friends, family, close colleagues' },
   { key: 'text', label: 'Text message', hint: 'Short, casual messages' },
+  { key: 'social', label: 'Social media', hint: 'Posts, captions and comments', ai: true },
+  { key: 'slang', label: 'Slang', hint: 'Street talk, with swear words kept', ai: true },
 ];
+export const BASE_CONTEXTS = CONTEXTS.filter((c) => !c.ai);
+export const CLOSEST = { natural: 'everyday', business: 'email', customer: 'email', social: 'friendly', slang: 'text' };
+/** The hand-written context closest to `key` (itself for the five base contexts). */
+export const baseOf = (key) => CLOSEST[key] || key;
 
 export const CATEGORIES = [
   ['basics', 'Polite basics'],
@@ -37,7 +48,7 @@ export const CATEGORIES = [
   ['phone', 'Phone & messages'],
 ];
 
-const KEYS = CONTEXTS.map((c) => c.key);
+const KEYS = BASE_CONTEXTS.map((c) => c.key);
 function P(cat, en, alt, block) {
   const v = Object.fromEntries(KEYS.map((k) => [k, []]));
   let ctx = null;
