@@ -171,6 +171,13 @@ const SAME = {
     yes: 'yes yeah yep yup',
     no: 'no nope nah',
     can: 'can could able',
+    refund: 'refund refunds refunded reimburse reimbursed reimbursement repay repaid repayment',
+    process: 'process processed processing handle handled handling dealt',
+    delay: 'delay delays delayed late lateness',
+    quote: 'quote quotation estimate',
+    push: 'push postpone postponed reschedule rescheduled',
+    see: 'see saw seen watch watched',
+    crazy: 'crazy insane wild',
   }),
   fr: sameWords({
     salut: 'salut bonjour bonsoir coucou hello yo wesh hey',

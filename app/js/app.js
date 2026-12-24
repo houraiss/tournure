@@ -414,7 +414,8 @@ function checkHtml(c, ctx) {
   if (checking) return '<div class="check wait"><span class="spinner"></span><span>Checking the meaning…</span></div>';
   if (!back) return '';
   const toFr = c.dir === 'en-fr';
-  const s = meaningScore(aiSet ? c.src : c.input, back, toFr ? 'en' : 'fr');
+  // Against the corrected sentence when the AI writer fixed one, so a typo isn't counted as a change.
+  const s = meaningScore(aiSet ? c.read?.fixed || c.src : c.input, back, toFr ? 'en' : 'fr');
   const [cls, title] = s >= 0.8 ? ['ok', 'Meaning check passed']
     : s >= 0.55 ? ['warn', 'Meaning check: close, worth a look'] : ['bad', 'Meaning check: it reads differently'];
   return `<div class="check ${cls}">${icon(cls === 'ok' ? 'check' : 'alert')}<div><strong>${title}</strong>
